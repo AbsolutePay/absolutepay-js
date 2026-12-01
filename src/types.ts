@@ -87,6 +87,13 @@ export interface Page<T = Record<string, unknown>> {
  */
 export type PaymentType = "CHECKOUT" | "WITHDRAWAL" | "PAYOUT" | "OFFRAMP" | "GIFTCARD";
 
+/**
+ * Who pays a payout's fee.
+ * - `sender` (default) — the recipient gets exactly the amount; the balance pays amount + fee.
+ * - `recipient` — the balance pays exactly the amount; the fee comes out of what the recipient gets.
+ */
+export type PayoutFeeMode = "sender" | "recipient";
+
 /** A single asset's balance within the workspace. */
 export interface Balance {
   /** Uppercase asset code this balance is denominated in, e.g. `"USDT"`. */
@@ -109,6 +116,13 @@ export interface FeePreview {
   paymentType: PaymentType;
   /** Total fee charged on the amount, as a decimal string. */
   fee: string;
-  /** Amount that nets out after the fee (`amount - fee`), as a decimal string. */
+  /**
+   * Amount that nets out after the fee, as a decimal string. For a payout: what the recipient gets
+   * (the amount itself when the sender pays the fee).
+   */
   net: string;
+  /** Payout previews only: who pays the fee — see {@link PayoutFeeMode}. */
+  feeMode?: PayoutFeeMode;
+  /** Payout previews only: what leaves the balance (amount + fee for `sender`, the amount for `recipient`). */
+  debit?: string;
 }

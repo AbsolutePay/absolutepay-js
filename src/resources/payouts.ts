@@ -1,6 +1,6 @@
 import type { Requester } from "../client.js";
 import { qs } from "../client.js";
-import type { IdempotencyOptions, Money, Page } from "../types.js";
+import type { IdempotencyOptions, Money, Page, PayoutFeeMode } from "../types.js";
 import { idempotencyHeaders } from "../types.js";
 
 /** One recipient line within a batch payout. */
@@ -15,19 +15,47 @@ export interface PayoutItem {
   memo?: string;
 }
 
+/** Body of {@link Payouts.create}. */
+export interface CreatePayoutParams {
+  /** One {@link PayoutItem} per recipient. Required, non-empty. */
+  items: PayoutItem[];
+  /** Who pays the fee for every item — see {@link PayoutFeeMode}. Optional; defaults to `sender`. */
+  feeMode?: PayoutFeeMode;
+}
+
+/** One recipient's sub-order within a {@link PayoutBatch}. */
+export interface PayoutSubOrder {
+  /** Destination wallet address. */
+  recipientAddress: string;
+  /** Network the sub-order pays out over. */
+  chain: string;
+  /** The requested amount. */
+  amount: Money;
+  /** Sub-order status, e.g. `PENDING`, `SUCCESS`, `PARTIAL`, `FAILED`. */
+  status: string;
+  /** The sub-order's total fee, as a decimal string, when priced. Who paid it is {@link PayoutSubOrder.feeMode}. */
+  fee?: string;
+  /** Who paid the fee — see {@link PayoutFeeMode}. */
+  feeMode?: PayoutFeeMode;
+  /** Amount actually delivered — relevant for a `PARTIAL` settlement. */
+  deliveredAmount?: string;
+  /** Additional fields passed through untyped. */
+  [k: string]: unknown;
+}
+
 /** A submitted payout batch and its per-recipient sub-orders. */
 export interface PayoutBatch {
   /** The batch reference id — pass to {@link Payouts.get} to poll its status. */
   merchantBatchNo: string;
   /** Overall batch status string (e.g. processing/settled/failed). */
   status: string;
-  /** Per-recipient sub-order records (one per {@link PayoutItem}), passed through untyped. */
-  subOrders: Array<Record<string, unknown>>;
+  /** Per-recipient sub-orders, one per {@link PayoutItem}. */
+  subOrders: PayoutSubOrder[];
   /** Additional provider-specific fields passed through untyped. */
   [k: string]: unknown;
 }
 
-/** A supported chain for withdrawing a given currency, with its fee and limits. */
+/** A supported chain for withdrawing a given currency, with its limits. Price a payout with `fees.preview`. */
 export interface WithdrawOption {
   /** Currency/asset code this option applies to, e.g. `"USDT"`. */
   currency: string;
@@ -35,14 +63,14 @@ export interface WithdrawOption {
   chain: string;
   /** Human-readable label for the chain, when provided. */
   label?: string;
-  /** Fixed network withdraw fee, as a decimal string. */
-  withdrawFee: string;
   /** Minimum amount per withdrawal, as a decimal string. */
   minWithdraw: string;
   /** Maximum amount per withdrawal, as a decimal string. */
   maxWithdraw: string;
   /** Block confirmations required before the withdrawal settles, when reported. */
   minConfirm?: number;
+  /** Whether a payout on this network needs the destination `memo`. */
+  memoRequired?: boolean;
   /** Additional provider-specific fields passed through untyped. */
   [k: string]: unknown;
 }
@@ -59,10 +87,15 @@ export class Payouts {
    *
    * @param params - The payout batch.
    * @param params.items - One {@link PayoutItem} per recipient. Required, non-empty.
+   * @param params.feeMode - Who pays the fee — see {@link PayoutFeeMode}. Optional; defaults to `sender`
+   *   (the recipient gets exactly the amount and the balance pays amount + fee). Preview the cost with
+   *   `fees.preview({ paymentType: "PAYOUT", chain, feeMode, ... })`.
    * @param opts - Optional request options.
    * @param opts.idempotencyKey - A unique client-generated key (e.g. a UUID) that makes the create safe to retry.
    * @returns The created {@link PayoutBatch} with its `merchantBatchNo` and sub-orders.
-   * @throws {AbsolutePayError} On failure (e.g. 401/403 missing `payouts:write`, 422 insufficient balance, 429 rate limit).
+   * @throws {AbsolutePayError} On failure, e.g. 400 `amount_below_fee` (recipient mode and the amount does not
+   *   cover the fee), 409 `insufficient_balance`, 503 `fee_unavailable` (the fee can't be priced right now; retry),
+   *   401/403 missing `payouts:write`, 429 rate limit.
    * @example
    * ```ts
    * const batch = await client.payouts.create(
@@ -71,12 +104,13 @@ export class Payouts {
    * );
    * ```
    */
-  create(params: { items: PayoutItem[] }, opts: IdempotencyOptions = {}): Promise<PayoutBatch> {
+  create(params: CreatePayoutParams, opts: IdempotencyOptions = {}): Promise<PayoutBatch> {
     return this.c.request("POST", "/v1/payouts", params, idempotencyHeaders(opts));
   }
 
   /**
-   * List the chains a currency can be paid out on, with each chain's fee and min/max limits.
+   * List the chains a currency can be paid out on, with each chain's min/max limits.
+   * For what a payout costs, use `fees.preview` with `paymentType: "PAYOUT"` and the `chain`.
    * @param params - Options.
    * @param params.currency - Currency/asset code to look up, e.g. `"USDT"`. Required.
    * @returns The raw `{ items, nextCursor }` (nextCursor always `null`) of {@link WithdrawOption}.

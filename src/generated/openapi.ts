@@ -33,7 +33,7 @@ export interface paths {
         };
         /**
          * List settled collections
-         * @description The settled record of your pay-ins, read straight from the ledger — the source of truth for accounting and reconciliation. Filter by time range with `from`/`to` (epoch milliseconds) and page with `limit` plus the opaque `before` cursor (stop when the response `nextCursor` is `null`); use `order` to sort by settlement time — `desc` (newest first, default) or `asc`. Each `items` row is a settled collection you match against your own order by its `merchantTradeNo`, alongside the `status`, `amount`, `currency`, and `paidAt`; the response also carries a `total` count for the filtered range. Read-only; needs the `ledger:read` scope. Use this for offline bookkeeping; `GET /v1/deposits` covers coins received on your permanent deposit addresses.
+         * @description The settled record of your pay-ins, read straight from the ledger — the source of truth for accounting and reconciliation. Filter by time range with `from`/`to` (epoch milliseconds) and page with `limit` plus the opaque `before` cursor (stop when the response `nextCursor` is `null`); use `order` to sort by settlement time — `desc` (newest first, default) or `asc`. Each `items` row is a settled collection you match against your own order by its `merchantTradeNo`, alongside the `status`, `amount`, `currency`, and `paidAt`, plus the total `fee` taken from it and the `net` that reached your balance (both `null` when no fee is known); the response also carries a `total` count for the filtered range. Read-only; needs the `ledger:read` scope. Payments on your customers' addresses are listed here too (`merchantTradeNo` = the `paymentId` of their `customer.payment.received` webhook). Use this for offline bookkeeping; `GET /v1/deposits` covers coins received on your own permanent deposit addresses.
          */
         get: operations["listReconciliationPayments"];
         put?: never;
@@ -73,7 +73,7 @@ export interface paths {
         };
         /**
          * Preview a fee
-         * @description Compute the total fee on a hypothetical amount before you transact, so you can show costs or net proceeds up front. Required query params are `amount` and `currency`; optionally pass `paymentType` (one of `CHECKOUT`, `WITHDRAWAL`, `PAYOUT`, `OFFRAMP`, `GIFTCARD`) to price a specific flow. `PAYOUT` is an alias for `WITHDRAWAL`. The response returns the total `fee` and the `net` (amount minus fee). This is a read-only estimate; it neither creates nor reserves anything. Needs the `balances:read` scope; returns `400` on an invalid amount or currency.
+         * @description Compute the total fee on a hypothetical amount before you transact, so you can show costs or net proceeds up front. Required query params are `amount` and `currency`; optionally pass `paymentType` (one of `CHECKOUT`, `WITHDRAWAL`, `PAYOUT`, `OFFRAMP`, `GIFTCARD`) to price a specific flow. `PAYOUT` is an alias for `WITHDRAWAL` — payouts and withdrawals share one fee dimension; a payout preview needs `chain` and takes an optional `feeMode` (`sender`, the default, or `recipient`), and also returns `debit` (what leaves your balance) with `net` as what the recipient gets. Conversion and subscription are not previewable here (conversion's cost is the spread in a live quote; subscription cycle fees are priced at settlement) — both return `400`. The response returns the total `fee`, the `net` (amount minus fee). This is a read-only estimate; it neither creates nor reserves anything. Needs the `balances:read` scope; returns `400` on an invalid amount or currency.
          */
         get: operations["previewFee"];
         put?: never;
@@ -93,15 +93,35 @@ export interface paths {
         };
         /**
          * List refunds
-         * @description The settled record of your refunds, read straight from the funds ledger — every refund that has actually moved money back to a customer, one row per settlement. Filter by time range with `from`/`to` (epoch milliseconds), narrow to a single asset with `currency`, and page with `limit` plus the opaque `before` cursor (stop when the response `nextCursor` is `null`); use `order` to sort by settlement time — `desc` (newest first, default) or `asc`. A refund you just created with `POST /v1/refunds` is still `PENDING` and will NOT appear here until it settles — poll `GET /v1/refunds/{id}` or watch the `charge.refunded` webhook for in-flight status; this list is strictly the money that has already moved. Each `items` row is a ledger entry with a `recordId`, `ts` (epoch ms), `currency`, signed `change` (a refund is a debit, so negative), `type` (always `REFUND`), and the originating `ref`; the response also carries a `total` count for the filtered range. Read-only; needs the `ledger:read` scope.
+         * @description The settled record of your refunds, read straight from the funds ledger — every refund that has actually moved money back to a customer, one row per settlement. Filter by time range with `from`/`to` (epoch milliseconds), narrow to a single asset with `currency`, and page with `limit` plus the opaque `before` cursor (stop when the response `nextCursor` is `null`); use `order` to sort by settlement time — `desc` (newest first, default) or `asc`. A refund you just created with `POST /v1/refunds` is still `PENDING` and will NOT appear here until it settles — poll `GET /v1/refunds/{id}` or watch the `charge.refunded` / `charge.refund_failed` webhooks for in-flight status; this list is strictly the money that has already moved. Each `items` row is a ledger entry with a `recordId`, `ts` (epoch ms), `currency`, signed `change` (a refund is a debit, so negative), `type` (always `REFUND`), and the originating `ref`; the response also carries a `total` count for the filtered range. Read-only; needs the `payments:read` scope.
          */
         get: operations["listRefunds"];
         put?: never;
         /**
          * Refund a settled order
-         * @description Refund all or part of a settled checkout/invoice order. The body takes the original order's `merchantTradeNo`, the `amount` to refund as a `{amount, currency}` object, an optional `reason`, and an optional `refundRequestId` that doubles as the idempotency key — it is auto-generated if omitted, so send your own to make retries safe. Responds `201` with the refund's `refundRequestId`, `amount`, and a `status` that starts at `PENDING`. Settlement is asynchronous: the `charge.refunded` webhook confirms the outcome (`REFUND_SUCCESS` or `REFUND_REJECTED`) and reverses the fees originally accrued — treat that webhook as the source of truth and process it idempotently. Send an `Idempotency-Key` header to make retries safe — the same key + body replays the original response, a different body returns `409`. Needs the `payments:write` scope; returns `400` if the amount exceeds the refundable remainder.
+         * @description Refund all or part of a settled checkout/invoice order. The body takes the original order's `merchantTradeNo` (for a checkout or invoice, its `token` works too: it names the checkout's paid order), the `amount` to refund as a `{amount, currency}` object, an optional `reason`, and an optional `refundRequestId` that doubles as the idempotency key — it is auto-generated if omitted, so send your own to make retries safe. Responds `201` with the refund's `refundRequestId`, `amount`, and a `status` that starts at `PENDING`. Settlement is asynchronous: a completed refund sends the `charge.refunded` webhook (`data.status: REFUNDED`) and reverses the fees originally accrued — process it idempotently. A rejected refund sends the `charge.refund_failed` webhook (`data.status: REFUND_FAILED`, same `refundId`): nothing was sent to the customer and the amount can be refunded again; its status here becomes `REFUND_REJECTED`. A refund your partner brand's support started for you (always back to the payer) carries `data.initiatedBy: {type: "partner", brand}` on both webhooks (see `RefundInitiator`); a refund you sent yourself carries no `initiatedBy`. Send an `Idempotency-Key` header to make retries safe — the same key + body replays the original response, a different body returns `409`. Needs the `payments:write` scope; returns `400` if the amount exceeds the refundable remainder, and `400 amount_below_minimum` for a refund sent on-chain (to the address the payer paid from) under that network's minimum — the same minimum as payouts (`minWithdraw` in `GET /v1/payouts/options`). Nothing is sent or reserved then.
          */
         post: operations["createRefund"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/refunds/chains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List refund networks
+         * @description The networks a refund of an order paid in `currency` (required) can be sent on, each with its display `label`, whether the destination needs a memo (`memoRequired`) and the network fee. Offer these when you name the refund destination yourself (`refundAddress` on `POST /v1/refunds`, for a payer who paid from an unknown wallet): a refund on a network outside this list is refused with `400 refund_chain_unsupported` before anything is sent. Read-only; needs the `payments:read` scope.
+         */
+        get: operations["listRefundChains"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -117,11 +137,108 @@ export interface paths {
         };
         /**
          * Get a refund
-         * @description Fetch a single refund by its id (the `refundRequestId` returned on create) and track it from `PENDING` to a terminal `REFUND_SUCCESS` or `REFUND_REJECTED`. The response echoes the `merchantTradeNo`, `refundRequestId`, `amount`, `currency`, and current `status`. Prefer the `charge.refunded` webhook as your primary signal and process it idempotently; use this poll as a fallback when a webhook is missed. Read-only, but needs the `payments:write` scope (same guard as creating a refund); returns `404` for an unknown id.
+         * @description Fetch a single refund by its id (the `refundRequestId` returned on create) and track it from `PENDING` to a terminal `REFUND_SUCCESS` or `REFUND_REJECTED`. The response echoes the `merchantTradeNo`, `refundRequestId`, `amount`, `currency`, and current `status`. A completed refund also sends the `charge.refunded` webhook (`data.status: REFUNDED`); a rejected one sends `charge.refund_failed` (`data.status: REFUND_FAILED`) and reads `REFUND_REJECTED` here. Read-only; needs the `payments:read` scope; returns `404` for an unknown id.
          */
         get: operations["getRefund"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/record-checks/{kind}/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description the kind of record: an invoice, a checkout link, a payout or a refund */
+                kind: "invoice" | "checkout" | "payout" | "refund";
+                /** @description an invoice's or checkout link's token, a payout's merchantBatchNo, or a refund's refundRequestId */
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read a record's status check
+         * @description What the latest status check of one of your invoices, checkout links, payouts or refunds found, with the record's status now. A result stays readable for 15 minutes. A check still `checking` after two minutes reads `done` with `lookup_failed`. Needs the same scope as asking for the check; returns `404` for a record that is not yours.
+         */
+        get: operations["getRecordCheck"];
+        put?: never;
+        /**
+         * Check a record's status now
+         * @description Ask for a status check of one of your invoices, checkout links, payouts or refunds that has no final status yet: the same check that runs automatically in the background, made now instead of at its next run. Use it when a payment, payout or refund looks stuck. The check runs in the background and only ever books a payment or outcome that has really happened, once; it never changes the record otherwise. Read the result with `GET` on the same path. Asking again while a check is running answers with that one. Needs the read scope of the kind in the path: `invoices:read` for `invoice`, `checkouts:read` for `checkout`, `payouts:read` for `payout`, `payments:read` for `refund`. Returns `404` for a record that is not yours or not of that kind (a checkout link's token under `invoice` is not found), `409` (`nothing_to_check`) when it already has its final status, and `429` after 5 checks of one record in 10 minutes or 60 checks in an hour. Test-mode records are checked the same way; a test payout or refund settles on its own and reads `test_mode`.
+         */
+        post: operations["checkRecordNow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/support-cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List your support cases
+         * @description The cases you and your team opened, most recently updated first (at most 50). Signed-in dashboard sessions only.
+         */
+        get: operations["listSupportCases"];
+        put?: never;
+        /**
+         * Report a problem
+         * @description Report a problem with one of your payments, payouts or refunds to your provider's support team. The record is attached from our own figures as it is now, so support sees what you see. A case is a conversation: it never changes the record or your balance. Signed-in dashboard sessions only: an API key gets `403`. Only an account opened through a partner platform has a provider to report to; any other account gets `409` (`no_brand`) and writes to support by email. Needs the record's read scope (`payments:read` for a payment or refund, `payouts:read` for a payout). Returns `404` for a record that is not yours, `200` with `existing: true` when you already have a case open on the same record and category, `409` (`already_reported`) when support is already looking into that record, and `429` after 10 cases in a day.
+         */
+        post: operations["openSupportCase"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/support-cases/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read a support case
+         * @description One of your cases: what you reported, the record as it was when you opened it, and your conversation with support, oldest first. Signed-in dashboard sessions only; `404` for a case that is not yours.
+         */
+        get: operations["getSupportCase"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/support-cases/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Write on a support case
+         * @description Write again on one of your cases that is not closed; it then waits on support. Signed-in dashboard sessions only. Returns `409` (`case_closed`) on a closed case (report the problem again from the record) and `429` after 30 messages on one case in a day.
+         */
+        post: operations["writeOnSupportCase"];
         delete?: never;
         options?: never;
         head?: never;
@@ -139,7 +256,7 @@ export interface paths {
         put?: never;
         /**
          * Create a payout
-         * @description Send a batch of one or more payouts from your `available` balance to external addresses. The body is `items`, an array of at least one `{recipientAddress, chain, amount, memo?}` entry; each recipient becomes a suborder you track independently. The request is accepted synchronously (`202`) returning a `merchantBatchNo` and per-suborder statuses, then settles asynchronously — watch the `payout.settled` / `payout.partial` / `payout.failed` webhooks, and note `deliveredAmount` on a `PARTIAL` result. Always send a unique `Idempotency-Key` header so a retried request never pays twice: the same key + body replays the original response, a different body returns `409`. Call `GET /v1/payouts/options` first to validate the chain and surface fees/limits. Needs the `payouts:write` scope; returns `400` on an unsupported chain or insufficient balance.
+         * @description Send a batch of one or more payouts from your `available` balance to external addresses. The body is `items`, an array of at least one `{recipientAddress, chain, amount, memo?}` entry (`memo` is the on-chain destination tag, required on networks with `memoRequired`, refused on networks known to take none, optional otherwise); each recipient becomes a suborder you track independently. Optional `feeMode` says who pays the fee: `sender` (default; the recipient gets exactly the amount, your balance pays amount + fee) or `recipient` (your balance pays exactly the amount, the fee comes out of what the recipient gets). Each suborder reports one total `fee`; preview it with `GET /v1/fees/preview?paymentType=PAYOUT`. The request is accepted synchronously (`202`) returning a `merchantBatchNo` and per-suborder statuses, then settles asynchronously — watch the `payout.settled` / `payout.partial` / `payout.failed` webhooks, and note `deliveredAmount` on a `PARTIAL` result. Always send a unique `Idempotency-Key` header so a retried request never pays twice: the same key + body replays the original response, a different body returns `409`. Call `GET /v1/payouts/options` first to validate the chain and its limits. An item on a memo network without its `memo` is refused with `422 memo_required`, and a `memo` on a network known to take none (ETH, TRX, SOL, …) with `422 memo_not_applicable`, before anything is recorded. Needs the `payouts:write` scope; returns `400` on an unsupported chain (`unsupported_chain`) or an amount outside the network's `minWithdraw`/`maxWithdraw` (`amount_below_minimum` / `amount_above_maximum`), `400 amount_below_fee` when the recipient pays the fee and the amount does not cover it, `409 insufficient_balance` when the balance is short (amount + fee when you pay the fee) or `409 fees_uncollected` when money held for fees or outflows in progress is what blocks it, and `503 fee_unavailable` when the fee can't be priced right now (retry shortly).
          */
         post: operations["createPayout"];
         delete?: never;
@@ -157,9 +274,29 @@ export interface paths {
         };
         /**
          * List payout options
-         * @description List the chains available to pay out a given `currency` (required query param), each returned with its `withdrawFee`, `minWithdraw`/`maxWithdraw` limits, `minConfirm`, and a human-readable network `label`. Call this before `POST /v1/payouts` to validate the recipient's chain, surface accurate costs, and enforce min/max amounts in your UI. Read-only; needs the `payouts:read` scope.
+         * @description List the chains available to pay out a given `currency` (required query param), each returned with its `minWithdraw`/`maxWithdraw` limits, `minConfirm`, and a human-readable network `label`. Call this before `POST /v1/payouts` to validate the recipient's chain and enforce min/max amounts in your UI; for what a payout costs, call `GET /v1/fees/preview` with `paymentType=WITHDRAWAL`, the `amount`, `currency`, `chain` and `feeMode`, which returns its one total `fee`. Read-only; needs the `payouts:read` scope.
          */
         get: operations["listWithdrawOptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/payouts/records": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List on-chain payout records
+         * @description The network's own record of your payouts as they went on chain — one row per payout item with its `txId`, `chain`, the item's requested `amount` and total `fee`, destination `address`, `blockNumber` once confirmed, and a `state` (`done`, `failed`, `cancelled`, `pending`). Use it to show a transaction hash or prove delivery; `withdrawOrderId` (`<merchantBatchNo>_<index>`) links a row to `GET /v1/payouts/{id}`. Filter by `currency`, a time window with `from`/`to` (epoch ms, at most 30 days apart, default the last 7 days) or one `withdrawOrderId`; page with `limit` (≤100) and `offset`. In test mode the rows come from your test payouts. Read-only; needs the `payouts:read` scope; `400 invalid_range` for a window over 30 days.
+         */
+        get: operations["listPayoutRecords"];
         put?: never;
         post?: never;
         delete?: never;
@@ -177,7 +314,7 @@ export interface paths {
         };
         /**
          * Get a payout
-         * @description Fetch a payout batch by its `merchantBatchNo` (the path `id`), including every suborder with its `recipientAddress`, `chain`, `amount`, `status`, `txid`, `deliveredAmount`, and `fee`. Use it to reconcile a batch that settled partially (`PARTIAL`) or to poll when a `payout.*` webhook is missed. Read-only; needs the `payouts:read` scope; returns `404` for an unknown batch.
+         * @description Fetch a payout batch by its `merchantBatchNo` (the path `id`), including every suborder with its `recipientAddress`, `chain`, `amount`, `status`, `txid`, `deliveredAmount`, and `fee`. Use it to reconcile a batch that settled partially (`PARTIAL`) or to poll when a `payout.*` webhook is missed. A FAILED payout your partner brand's support retried for you carries `retriedBy` (the new payout's `merchantBatchNo`); the retry carries `retryOf` and `initiatedBy: {type: "partner", brand}` (see `PayoutInitiator`), and its webhooks carry the same two fields. Read-only; needs the `payouts:read` scope; returns `404` for an unknown batch.
          */
         get: operations["getPayout"];
         put?: never;
@@ -237,7 +374,7 @@ export interface paths {
         };
         /**
          * List deposits
-         * @description List settled deposits received on your permanent deposit addresses (the ones from `POST /v1/deposits/address`) over a time window. Optional `chain` narrows to one network code; `from`/`to` are unix-millisecond bounds and default to the last 30 days. Each `items` entry carries its `transactionId`, `chain`, `currency`, `amount`, settlement `status` (e.g. `PAID`), the on-chain `txHash`, and `createdAt` (unix ms). Page with the opaque `before` cursor (start with none; pass back the response `nextCursor` until it is `null`) and use `order` to sort by receipt time — `desc` (newest first, default) or `asc`. Read-only; needs the `balances:read` scope.
+         * @description List settled deposits received on your permanent deposit addresses (the ones from `POST /v1/deposits/address`) over a time window. Deposits are free, and each one credited is also announced with the `deposit.received` webhook (`depositId` = the entry's `transactionId`). Optional `chain` narrows to one network code; `from`/`to` are unix-millisecond bounds and default to the last 30 days. Each `items` entry carries its `transactionId`, `chain`, `currency`, `amount`, settlement `status` (e.g. `PAID`), the on-chain `txHash`, and `createdAt` (unix ms). Page with the opaque `before` cursor (start with none; pass back the response `nextCursor` until it is `null`) and use `order` to sort by receipt time — `desc` (newest first, default) or `asc`. Read-only; needs the `balances:read` scope.
          */
         get: operations["listDeposits"];
         put?: never;
@@ -288,6 +425,246 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/conversions/currencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Convertible currencies
+         * @description The currencies your account can convert. Pick one, then list its pairs with `GET /v1/conversions/pairs`. Read-only; needs the `convert:read` scope.
+         */
+        get: operations["listConversionCurrencies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/conversions/pairs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conversion pairs
+         * @description The pairs a currency trades in, each with the smallest and largest amount a quote may sell (`sellMin`/`sellMax`) and buy (`buyMin`/`buyMax`). A quote outside these limits is refused, so offer only listed pairs and bound the amount by them. `side=sell` lists pairs that sell `currency`, `side=buy` pairs that buy it; omit `side` for both. Read-only; needs the `convert:read` scope.
+         */
+        get: operations["listConversionPairs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/conversions/{orderId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a conversion
+         * @description One conversion by the `orderId` that `POST /v1/conversions` returned. A conversion answered `PENDING` is still being filled: this call re-checks it and returns `SUCCESS` or `FAILED` once it is final (we also check pending conversions every minute, so polling every few seconds is not needed). Once final, a `SUCCESS` conversion appears in `GET /v1/conversions` and the ledger. Read-only; needs the `convert:read` scope; returns `404` for an order id that is not one of your conversions.
+         */
+        get: operations["getConversion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List customers
+         * @description Your customers, newest first by default. Optional `q` matches the id, description or email (case-insensitive). Page with `limit` and the opaque `before` cursor until `nextCursor` is `null`; `order` is `desc` (default) or `asc`. Needs the `customers:read` scope.
+         */
+        get: operations["listCustomers"];
+        put?: never;
+        /**
+         * Create a customer
+         * @description Register one of your own customers under an `id` you choose (1-50 letters, digits, `_` or `-`; it must not start with `treasury_`). Creating an id that already exists returns the existing customer with `200` instead of a duplicate, so a retried create is safe. Optional `description`, `type` (`individual` default, or `corporate`), `email`, and the customer's own payout address (`withdrawAddress` + `withdrawChain`). Give each customer permanent receive addresses with `POST /v1/customers/{id}/addresses`. Needs the `customers:write` scope.
+         */
+        post: operations["createCustomer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers/chains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List networks for customer addresses
+         * @description The networks a customer address can be created on, each with its `chain` code, a display `label` and the `currencies` it accepts. Needs the `customers:read` scope.
+         */
+        get: operations["listCustomerChains"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a customer
+         * @description One customer by your id. Needs the `customers:read` scope; `404` for an unknown id.
+         */
+        get: operations["getCustomer"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a customer
+         * @description Delete the customer and all of its addresses; they stop receiving. Payments that already arrived stay in your balance and history. Needs the `customers:write` scope.
+         */
+        delete: operations["deleteCustomer"];
+        options?: never;
+        head?: never;
+        /**
+         * Update a customer
+         * @description Change any of `description`, `type`, `email`, `withdrawAddress`, `withdrawChain`; fields you leave out keep their value. Needs the `customers:write` scope.
+         */
+        patch: operations["updateCustomer"];
+        trace?: never;
+    };
+    "/v1/customers/{id}/addresses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a customer's addresses
+         * @description The customer's live addresses, one per network. Needs the `customers:read` scope.
+         */
+        get: operations["listCustomerAddresses"];
+        put?: never;
+        /**
+         * Create a customer address
+         * @description Give the customer a permanent receive address on one network (`chain`, from `GET /v1/customers/chains`). Idempotent: asking again for the same network returns the same address. Every payment to it is a payment to you, with the same processing fee as your checkout payments; it credits your balance and is announced with the `customer.payment.received` webhook carrying the customer id. Needs the `customers:write` scope; while a limit applies to an account opened through a partner brand, it also needs our allowance for uncapped intake; `400` for an unsupported network.
+         */
+        post: operations["createCustomerAddress"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers/{id}/addresses/evm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create one EVM address for several networks
+         * @description One address that receives on every EVM network you list in `chains` (for example `ETH`, `BSC`, `MATIC`, `ARBEVM`, `BASEEVM`, `OPBNB`). The response lists one entry per network, all with the same `address`. `400 not_evm_chain` if a network is not EVM. Needs the `customers:write` scope; while a limit applies to an account opened through a partner brand, it also needs our allowance for uncapped intake.
+         */
+        post: operations["createCustomerEvmAddress"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers/{id}/addresses/{chain}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a customer address
+         * @description One address with its live state — `risk` (flagged; payments may be held) and `expired`. Needs the `customers:read` scope.
+         */
+        get: operations["getCustomerAddress"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a customer address
+         * @description The address stops receiving. Needs the `customers:write` scope.
+         */
+        delete: operations["deleteCustomerAddress"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers/{id}/addresses/{chain}/simulate-payment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Simulate a payment (test mode)
+         * @description Test-mode accounts only: a payment of `amount` `currency` arrives on this address now — it credits your test balance, appears in the customer's payments and fires `customer.payment.received`, exactly like a real one. Live accounts get `409 simulation_unavailable`. Needs the `customers:write` scope.
+         */
+        post: operations["simulateCustomerPayment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/customers/{id}/payments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a customer's payments
+         * @description Payments received on the customer's addresses over a window (`from`/`to`, unix ms, default the last 30 days), newest first; optional `chain` narrows to one network. Page with the opaque `before` cursor until `nextCursor` is `null`. Needs the `customers:read` scope.
+         */
+        get: operations["listCustomerPayments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/conversions/quote": {
         parameters: {
             query?: never;
@@ -317,13 +694,13 @@ export interface paths {
         };
         /**
          * Conversions history
-         * @description The settled record of your conversions, read straight from the funds ledger — every asset swap that has actually settled, so you can reconcile realized conversions against your own books. Filter by time range with `from`/`to` (epoch milliseconds), narrow to a single asset with `currency`, and page with `limit` plus the opaque `before` cursor (stop when the response `nextCursor` is `null`); use `order` to sort by settlement time — `desc` (newest first, default) or `asc`. A conversion is recorded only once it settles: a swap still in `PENDING` from `POST /v1/conversions` will NOT appear here yet. Each `items` row is a ledger entry with a `recordId`, `ts` (epoch ms), `currency`, signed `change` (the sell leg debits, the buy leg credits), `type` (always `CONVERT`), and the originating order `ref`; the response also carries a `total` count for the filtered range. Read-only; needs the `ledger:read` scope.
+         * @description The settled record of your conversions, read straight from the funds ledger — every asset swap that has actually settled, so you can reconcile realized conversions against your own books. Filter by time range with `from`/`to` (epoch milliseconds), narrow to a single asset with `currency`, and page with `limit` plus the opaque `before` cursor (stop when the response `nextCursor` is `null`); use `order` to sort by settlement time — `desc` (newest first, default) or `asc`. A conversion is recorded only once it settles: a swap still in `PENDING` from `POST /v1/conversions` will NOT appear here yet. Each `items` row is a ledger entry with a `recordId`, `ts` (epoch ms), `currency`, signed `change` (the sell leg debits, the buy leg credits), `type` (always `CONVERT`), and the originating order `ref`; the response also carries a `total` count for the filtered range. Read-only; needs the `convert:read` scope.
          */
         get: operations["listConversions"];
         put?: never;
         /**
          * Execute a conversion
-         * @description Execute a conversion previously quoted by `POST /v1/conversions/quote`, moving balance from the sell asset into the buy asset. The body takes the `quoteId` plus the `sell` and `buy` Money objects echoed from the quote. Responds `201` with an `orderId`, a `status` (`SUCCESS`, `PENDING`, or `FAILED`), and the final `sell`/`buy` amounts. Re-quote first if the quote has expired. Send an `Idempotency-Key` header to make retries safe — the same key + body replays the original response, a different body returns `409`. Needs the `convert:write` scope; returns `400` for an expired or unknown quote.
+         * @description Execute a conversion previously quoted by `POST /v1/conversions/quote`, moving balance from the sell asset into the buy asset. The body takes the `quoteId` plus the `sell` and `buy` Money objects echoed from the quote. Responds `201` with an `orderId`, a `status` (`SUCCESS`, `PENDING`, or `FAILED`), and the final `sell`/`buy` amounts; follow a `PENDING` conversion with `GET /v1/conversions/{orderId}`. A quote converts once: executing it again returns `409 quote_used`. Re-quote first if the quote has expired. Send an `Idempotency-Key` header to make retries safe — the same key + body replays the original response, a different body returns `409`. Needs the `convert:write` scope; returns `400` for an expired or unknown quote.
          */
         post: operations["executeConversion"];
         delete?: never;
@@ -429,13 +806,13 @@ export interface paths {
         };
         /**
          * List checkouts
-         * @description List your hosted checkout links (the `checkout` kind only — invoices are listed separately via `GET /v1/invoices`). Filter by `status` (`OPEN`, `PAID`, `EXPIRED`, or `VOID`) and search references with `q`. Results are keyset-ordered newest-first by default; page with `limit` and the opaque `before` cursor, and stop when the response `nextCursor` is `null`. Use `order` to sort by creation time — `desc` (newest first, default) or `asc` (oldest first). Each item includes the `token`, `reference`, `amount`, `status`, `opens`, and timestamps. Read-only; needs the `invoices:read` scope.
+         * @description List your hosted checkout links (the `checkout` kind only — invoices are listed separately via `GET /v1/invoices`). Filter by `status` (`OPEN`, `PAID`, `EXPIRED`, or `VOID`) and search references with `q`. Results are keyset-ordered newest-first by default; page with `limit` and the opaque `before` cursor, and stop when the response `nextCursor` is `null`. Use `order` to sort by creation time — `desc` (newest first, default) or `asc` (oldest first). Each item includes the `token`, `reference`, `amount`, `status`, `opens`, and timestamps. Read-only; needs the `checkouts:read` scope.
          */
         get: operations["listCheckouts"];
         put?: never;
         /**
          * Create a checkout
-         * @description Create a shareable hosted checkout link where the payer picks which asset and chain to pay with on the hosted page — the counterpart to `POST /v1/invoices`, which instead fixes a `chain` and mints the deposit address up front. The body requires `reference` and `amount`, and optionally takes `description`, `customerEmail`, `expiresAt` (epoch ms), and `redirectUrl` (the payer returns there on a terminal state with `?token=&status=`). Responds `201` with a `token` plus a `checkoutUrl` (or relative `payPath`) to send the customer to, and an initial `status` of `OPEN`. It settles like any pay-in — fulfill on the `payment.succeeded` webhook. Checkouts and invoices share one table split by `kind`, so this `token` is a checkout: passing it to the invoice endpoints returns `404`. Needs the `invoices:write` scope; returns `400` on a bad amount.
+         * @description Create a shareable hosted checkout link where the payer picks which asset and chain to pay with on the hosted page — the counterpart to `POST /v1/invoices`, which instead fixes a `chain` and mints the deposit address up front. The body requires `reference` and `amount`, and optionally takes `description`, `customerEmail`, `expiresAt` (epoch ms), and `redirectUrl` (the payer returns there on a terminal state with `?token=&status=`). Responds `201` with a `token` plus a `checkoutUrl` (or relative `payPath`) to send the customer to, and an initial `status` of `OPEN`. It settles like any pay-in — fulfill on the `payment.succeeded` webhook. Checkouts and invoices share one table split by `kind`, so this `token` is a checkout: passing it to the invoice endpoints returns `404`. Needs the `checkouts:write` scope; returns `400` on a bad amount.
          */
         post: operations["createCheckoutLink"];
         delete?: never;
@@ -453,23 +830,83 @@ export interface paths {
         };
         /**
          * Get a checkout
-         * @description Fetch a single hosted checkout link by its `token`, returning the full record: `reference`, `amount`, `status`, `paused`, `opens`, `txId`/`paidChain` once paid, any `activeDeposit` to resume, and timestamps. This endpoint is kind-scoped — it resolves only `checkout` tokens and returns `404` if the token is an invoice (use `GET /v1/invoices/{token}` for those) or unknown. Read-only; needs the `invoices:read` scope.
+         * @description Fetch a single hosted checkout link by its `token`, returning the full record: `reference`, `amount`, `status`, `paused`, `opens`, `txId`/`paidChain` once paid, any `activeDeposit` to resume, and timestamps. This endpoint is kind-scoped — it resolves only `checkout` tokens and returns `404` if the token is an invoice (use `GET /v1/invoices/{token}` for those) or unknown. Read-only; needs the `checkouts:read` scope.
          */
         get: operations["getCheckout"];
         put?: never;
         post?: never;
         /**
          * Void a checkout
-         * @description Void a checkout link so it can no longer be paid, returning `{ ok: true }`. Voiding is terminal — the link moves to `VOID` and cannot be reopened; issue a new checkout instead. Kind-scoped, so a non-checkout or unknown `token` returns `404`. Needs the `invoices:write` scope.
+         * @description Void a checkout link so it can no longer be paid, returning `{ ok: true }`. Voiding is terminal — the link moves to `VOID` and cannot be reopened; issue a new checkout instead. Kind-scoped, so a non-checkout or unknown `token` returns `404`. Needs the `checkouts:write` scope.
          */
         delete: operations["deleteCheckout"];
         options?: never;
         head?: never;
         /**
          * Update a checkout
-         * @description Update a checkout link's mutable fields only: `paused` (pause/unpause — a paused link won't accept payment), `redirectUrl`, `expiresAt`, and `description`. Omit a field to leave it unchanged; send `null` on `redirectUrl`/`expiresAt`/`description` to clear it. The `amount`, `currency`, `kind`, and `status` are immutable and cannot be patched. Returns the updated checkout; kind-scoped, so a non-checkout or unknown `token` returns `404`. Needs the `invoices:write` scope; returns `400` on an invalid field.
+         * @description Update a checkout link's mutable fields only: `paused` (pause/unpause — a paused link won't accept payment), `redirectUrl`, `expiresAt`, and `description`. Omit a field to leave it unchanged; send `null` on `redirectUrl`/`expiresAt`/`description` to clear it. The `amount`, `currency`, `kind`, and `status` are immutable and cannot be patched. Returns the updated checkout; kind-scoped, so a non-checkout or unknown `token` returns `404`. Needs the `checkouts:write` scope; returns `400` on an invalid field.
          */
         patch: operations["updateCheckout"];
+        trace?: never;
+    };
+    "/v1/checkouts/{token}/transaction": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * On-chain transfers of a checkout
+         * @description Every on-chain transfer the checkout's deposit order received, split into transfers that arrived while the order was valid (`inTerm`) and after it expired (`outOfTerm`), each confirmed (`done`) or still confirming (`wait`), with the sender, hash, compliance status and timestamps. `order` is what you are credited and `pay` what the payer pays (they differ when the payer paid in another token). Returns `404` until a payer has picked a network. Read-only; needs the `checkouts:read` scope.
+         */
+        get: operations["getCheckoutTransaction"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/checkouts/{token}/accept-underpayment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept an underpayment as paid
+         * @description Accept a checkout that closed with only part of its amount received (status `EXPIRED`, `paymentException: UNDERPAID`) as paid for what arrived. The checkout becomes `PAID`, `shortAccepted` records when and for how much, and the `payment.succeeded` webhook is sent once, with `amount` = what was received, `underpaymentAccepted: true` and the original `price` (it carries `initiatedBy: {type: "partner", brand}` when your partner brand's support accepted it for you). What arrived was already credited to your balance, and its fees charged, when the checkout closed; accepting moves no money and charges nothing again. Money that arrives after the acceptance is late money of its own (`payment.late`, or `payment.overpaid` past the price), never a second `payment.succeeded`. The optional `reason` is kept in your activity record. Kind-scoped (`404` for an invoice token or another account's checkout); `409` with `not_underpaid` when the checkout did not close part-paid and `already_accepted` when it was accepted before. Needs the `checkouts:write` scope.
+         */
+        post: operations["acceptCheckoutUnderpayment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/checkouts/{token}/refund-overpayment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refund the overpaid difference
+         * @description Send back exactly what a paid checkout received beyond its amount (`amountReceived − amount`, in the checkout's currency) to whoever paid: their account when they paid from one, else the address they paid from — never an address you name. It is a refund like any other (`POST /v1/refunds`): it counts toward the checkout's refund cap and your refund rate limits, starts `PENDING`, and ends with the `charge.refunded` or `charge.refund_failed` webhook. It can happen once per checkout: its `refundRequestId` is fixed, so a retry or a second click is `409 already_refunded` and nothing is sent twice. Responds `201` with the refund and `extra`, the amount returned. `409` with `not_overpaid` when the checkout is not paid with more than its amount, and `refund_source_unknown` ("refund from the payer's details is not possible for this one") when neither the payer's account nor the address they paid from is known — refund that one with `POST /v1/refunds` and a `refundAddress`. Kind-scoped (`404` for an invoice token or another account's checkout). Needs the `payments:write` scope.
+         */
+        post: operations["refundCheckoutOverpayment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/invoices": {
@@ -524,6 +961,26 @@ export interface paths {
         patch: operations["updateInvoice"];
         trace?: never;
     };
+    "/v1/invoices/{token}/transaction": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * On-chain transfers of a invoice
+         * @description Every on-chain transfer the invoice's deposit order received, split into transfers that arrived while the order was valid (`inTerm`) and after it expired (`outOfTerm`), each confirmed (`done`) or still confirming (`wait`), with the sender, hash, compliance status and timestamps. `order` is what you are credited and `pay` what the payer pays (they differ when the payer paid in another token). Returns `404` until a payer has picked a network. Read-only; needs the `invoices:read` scope.
+         */
+        get: operations["getInvoiceTransaction"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/offramp/countries": {
         parameters: {
             query?: never;
@@ -553,13 +1010,13 @@ export interface paths {
         };
         /**
          * List bank accounts
-         * @description List your registered bank accounts available as off-ramp destinations. Each returns its `bankAccountId`, `bankAccountName`, `bankName`, `countryName`, `iban`, and a `status` (`approved`, `pending`, `materials`, or `rejected`) — a `memo` carries the reason when rejected, and only `approved` accounts can receive a withdrawal. Read-only; needs the `payouts:read` scope.
+         * @description List your registered bank accounts available as off-ramp destinations. Each returns its `bankAccountId`, `bankAccountName`, `bankName`, `countryName`, `iban`, and a `status` (`approved`, `pending`, `materials`, or `rejected`) — a `memo` carries the reason when rejected, or what review asks for when it needs documents (`materials`), and only `approved` accounts can receive a withdrawal. Read-only; needs the `payouts:read` scope.
          */
         get: operations["listOffRampBanks"];
         put?: never;
         /**
          * Register a bank
-         * @description Register a bank account as an off-ramp destination. The body requires `bankAccountName` (must match your verified identity), `bankName`, `countryId` (from `GET /v1/offramp/countries`), `iban`, and a `file` (a base64 bank statement for verification); `swift`, `address`, and `remittanceLineNumber` are optional. Responds `201` with the bank and its initial `status`. The account is reviewed before it can receive funds, and may ask for more documents (`status: materials`) via `POST /v1/offramp/banks/{bankAccountId}/materials`. Needs the `payouts:write` scope; returns `400` on invalid bank details.
+         * @description Register a bank account as an off-ramp destination. The body requires `bankAccountName` (must match your verified identity), `bankName`, `countryId` (from `GET /v1/offramp/countries`), `iban`, `swift`, the bank's `address`, and a `file` (a base64 bank statement for verification, jpg/png up to 4MB); `remittanceLineNumber` and the intermediary bank (`agentBankName`, `agentBankSwift`) are optional. Responds `201` with the bank and its initial `status`. The account is reviewed before it can receive funds, and may ask for more documents (`status: materials`) via `POST /v1/offramp/banks/{bankAccountId}/materials`. Needs the `payouts:write` scope; returns `400` on invalid bank details.
          */
         post: operations["registerOffRampBank"];
         delete?: never;
@@ -599,7 +1056,7 @@ export interface paths {
         put?: never;
         /**
          * Submit bank documents
-         * @description Upload supplementary verification documents for a bank account that is under review (`status: materials`), identified by `bankAccountId` in the path. The body takes `certificate` (company registration / business license) and `passport` (government-issued ID), each an array of 1–5 base64 files up to 4MB (jpg/png/pdf). Responds `202` with `{ ok: true }`; the account becomes usable once review passes. Needs the `payouts:write` scope; returns `400` on missing or oversized files.
+         * @description Upload supplementary verification documents for a bank account that is under review (`status: materials`), identified by `bankAccountId` in the path. The body takes `certificate` (company registration / business license), `passport` (government-issued ID), `shareHolders` (shareholder register) and `shareHoldingStructure` (ownership structure chart), each an array of 1–5 base64 files up to 4MB (jpg/png/pdf), plus an optional `additional` array for anything else the review asked for. Responds `202` with `{ ok: true }`; the account becomes usable once review passes. Needs the `payouts:write` scope; returns `400` on missing or oversized files.
          */
         post: operations["submitOffRampBankMaterials"];
         delete?: never;
@@ -619,7 +1076,7 @@ export interface paths {
         put?: never;
         /**
          * Preview an off-ramp
-         * @description Quote a crypto-to-fiat off-ramp before committing. The body requires `cryptoCurrency`, `fiatCurrency`, and `cryptoAmount` (subject to a per-transaction minimum of 1000 USDT-equivalent). The response returns a `quoteToken` plus the resulting `fiatAmount`, `fiatRate`, and a `validPeriod`. Quotes are short-lived — pass the `quoteToken` to `POST /v1/offramp/withdraw` promptly, and re-quote if it expires. Needs the `payouts:write` scope; returns `400` below the minimum or for an unsupported pair.
+         * @description Quote a crypto-to-fiat off-ramp before committing. The body requires `cryptoCurrency`, `fiatCurrency`, and `cryptoAmount` (subject to a per-transaction minimum of 1000 USDT-equivalent). The response returns a `quoteToken` plus the resulting `fiatAmount`, `fiatRate`, and a `validPeriod`. Quotes are short-lived — pass the `quoteToken` to `POST /v1/offramp/withdraw` promptly, and re-quote if it expires. Needs the `payouts:write` scope; returns `400` below the minimum or for an unsupported pair. Off-ramp is available to registered companies only: every off-ramp endpoint returns `403 business_only` for an individual account.
          */
         post: operations["offRampQuote"];
         delete?: never;
@@ -668,6 +1125,130 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/onramp/banks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Bank accounts for deposits
+         * @description List your registered bank accounts — the same accounts as the off-ramp (register them with `POST /v1/offramp/banks`). A bank deposit must be wired from an `approved` account. Read-only; needs the `onramp:read` scope.
+         */
+        get: operations["listOnRampBanks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/onramp/quote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Quote a bank deposit
+         * @description Price a bank deposit (fiat in, crypto credited to your balance). The body takes `cryptoCurrency` (USDT or USDC), `fiatCurrency` (USD), the approved `bankAccountId` you will wire from, and exactly one of `fiatAmount` (what you wire) or `cryptoAmount` (what you want credited). The response carries a short-lived `quoteToken`, both amounts, the rate and the estimated fees. Needs the `onramp:write` scope; returns `403 business_only` for an individual account (bank deposits are for registered companies only), `422 bank_not_approved` for a bank account that is not approved and `403` for an account opened through a partner brand that is not verified, has on-ramp switched off, or has a limit without our allowance for uncapped intake.
+         */
+        post: operations["onRampQuote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/onramp/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List bank deposits
+         * @description List your bank deposit orders, newest first by default. Filter by `status` and search with `q`; page with `limit` and the `before` cursor until `nextCursor` is `null`. Read-only; needs the `onramp:read` scope.
+         */
+        get: operations["listOnRampOrders"];
+        put?: never;
+        /**
+         * Create a bank deposit
+         * @description Turn a quote into a deposit order. The body names only the `quoteToken` and the `bankAccountId` it was priced for; the amounts are the quote's. Responds `201` with the order in `PENDING`, the bank account to wire to (`payTo`) and the `transferRemark` the wire must carry. Wire exactly `fiatAmount`, then confirm with the receipt. Send an `Idempotency-Key` header to make retries safe. Needs the `onramp:write` scope; returns `404 quote_not_found` / `409 quote_expired` for a quote that is not yours or has lapsed.
+         */
+        post: operations["createOnRampOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/onramp/orders/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a bank deposit
+         * @description One deposit order by `id`. An open order is refreshed before it is returned. Read-only; needs the `onramp:read` scope.
+         */
+        get: operations["getOnRampOrder"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/onramp/orders/{id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm the transfer
+         * @description Tell us the wire has been sent, with the transfer `receipt` (jpg/png/pdf, base64, up to 4MB). The order moves to `PROCESSING` while the transfer is checked; it becomes `SUCCESS` (the crypto is credited, `onramp.succeeded` webhook) or `FAILED` (`onramp.failed`). Needs the `onramp:write` scope; returns `409 not_awaiting_payment` unless the order is `PENDING`.
+         */
+        post: operations["confirmOnRampOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/onramp/orders/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel a bank deposit
+         * @description Cancel an order that is still `PENDING` (no transfer confirmed). Needs the `onramp:write` scope; returns `409 not_cancellable` otherwise.
+         */
+        post: operations["cancelOnRampOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/giftcards/templates": {
         parameters: {
             query?: never;
@@ -677,7 +1258,7 @@ export interface paths {
         };
         /**
          * List gift-card templates
-         * @description List the available gift-card cover designs you can issue cards from. Each template returns an `id` (pass it as `templateId` when issuing a card), a `titleEn`, an `imageUrl`, and a `coverType`. Call this to build a design picker before `POST /v1/giftcards`. Read-only; needs the `balances:read` scope.
+         * @description List the available gift-card cover designs you can issue cards from. Each template returns an `id` (pass it as `templateId` when issuing a card), a `titleEn`, an `imageUrl`, and a `coverType`. Call this to build a design picker before `POST /v1/giftcards`. Read-only; needs the `payments:read` scope.
          */
         get: operations["listGiftTemplates"];
         put?: never;
@@ -697,13 +1278,13 @@ export interface paths {
         };
         /**
          * List gift cards
-         * @description List the gift cards you have issued. Filter by `status` (`PENDING`, `ACTIVE`, `REDEEMED`, `FROZEN`, `FAILED`, or `REVIEW`) and search with `q`; page with `limit` and the opaque `before` cursor until the response `nextCursor` is `null`. Use `order` to sort by creation time — `desc` (newest first, default) or `asc` (oldest first). The secret `cardKey` is omitted from list items unless your key is allowed to see it. Read-only; needs the `balances:read` scope.
+         * @description List the gift cards you have issued. Filter by `status` (`PENDING`, `ACTIVE`, `REDEEMED`, `FROZEN`, `FAILED`, or `REVIEW`) and search with `q`; page with `limit` and the opaque `before` cursor until the response `nextCursor` is `null`. Use `order` to sort by creation time — `desc` (newest first, default) or `asc` (oldest first). The secret `cardKey` is omitted from list items unless your key holds `payouts:write`. Read-only; needs the `payments:read` scope.
          */
         get: operations["listGiftCards"];
         put?: never;
         /**
          * Issue a gift card
-         * @description Issue a prepaid gift card funded from your balance. The body requires a `title`, a `templateId` (from `GET /v1/giftcards/templates`), and an `amount`. Responds `201` with the created card: its `cardNum`, the redemption `cardKey` (a secret — store it securely and hand it only to the recipient), `amount`, and a `status` that starts at `PENDING` and moves to `ACTIVE` once funded. Send an `Idempotency-Key` header to make retries safe — the same key + body replays the original response, a different body returns `409`. Needs the `payments:write` scope; returns `400` on a bad template or amount.
+         * @description Issue a prepaid gift card funded from your balance. The body requires a `title`, a `templateId` (from `GET /v1/giftcards/templates`), and an `amount`. Responds `201` with the created card: its `cardNum`, the redemption `cardKey` (a secret — store it securely and hand it only to the recipient), `amount`, and a `status` that starts at `PENDING` and moves to `ACTIVE` once paid (the `giftcard.paid` webhook fires then). The card is recorded before it is issued, so a timed-out request still appears in the list as `UNKNOWN`. Send an `Idempotency-Key` header to make retries safe — the same key + body returns the card on record (even after a timeout) and never issues a second one, a different body returns `409`. Needs the `payments:write` and `payouts:write` scopes, since a card is transferable value taken out of your balance; returns `400` on a bad template or amount and `409 fees_uncollected` when the amount would spend money held for fees or for outflows in progress.
          */
         post: operations["createGiftCard"];
         delete?: never;
@@ -721,7 +1302,7 @@ export interface paths {
         };
         /**
          * Get a gift card
-         * @description Fetch a single issued gift card by its `cardNum` (path param), returning its `title`, `templateId`, `amount`, and current `status` — poll it to watch a card move from `PENDING` to `ACTIVE`. The secret `cardKey` is included only when your key is allowed to see it; otherwise it is omitted. Read-only; needs the `balances:read` scope.
+         * @description Fetch one of your gift cards by its `cardNum` or its `id` (path param), refreshed from the card network first (a card your account did not issue answers `404`), returning its `title`, `templateId`, `amount`, and current `status` — poll it to watch a card move from `PENDING` to `ACTIVE`. The secret `cardKey` is included only when your key holds `payouts:write`; otherwise it is omitted. Read-only; needs the `payments:read` scope.
          */
         get: operations["getGiftCard"];
         put?: never;
@@ -761,16 +1342,68 @@ export interface components {
             /** @example 0 */
             locked: string;
         };
+        WithdrawalRecord: {
+            /** @description the network withdrawal record id */
+            id: string;
+            /** @description your payout item, `<merchantBatchNo>_<index>` */
+            withdrawOrderId?: string;
+            currency: string;
+            chain: string;
+            /** @description the payout item's amount, as you requested it */
+            amount: string;
+            /** @description the item's total fee, as on `GET /v1/payouts/{id}`; absent when the record matches none of your payouts */
+            fee?: string;
+            address: string;
+            memo?: string;
+            /** @description on-chain transaction hash */
+            txId?: string;
+            /** @description present once confirmed on chain */
+            blockNumber?: string;
+            /** @description the provider's raw status code (DONE, CANCEL, FAIL, PEND, …), for support */
+            providerStatus: string;
+            /**
+             * @deprecated
+             * @description Deprecated: the same value as `providerStatus`, kept for compatibility. Read `providerStatus` instead.
+             */
+            gateStatus: string;
+            /** @enum {string} */
+            state: "done" | "failed" | "cancelled" | "pending";
+            failReason?: string;
+            /**
+             * Format: int64
+             * @description epoch ms
+             */
+            createdAt: number;
+            /**
+             * Format: int64
+             * @description epoch ms of the final status
+             */
+            finishedAt?: number;
+        };
+        RefundChain: {
+            /** @example TRX */
+            chain: string;
+            /** @example USDT */
+            currency: string;
+            /** @description network display name */
+            label: string;
+            /** @description the destination needs a memo / tag on this network */
+            memoRequired: boolean;
+            explorerUrl?: string;
+            feePercent?: string;
+            feeFixed?: string;
+        };
         WithdrawOption: {
             currency: string;
             /** @example MATIC */
             chain: string;
             /** @description human network name, e.g. Ethereum(ERC20) */
             label?: string;
-            withdrawFee?: string;
             minWithdraw?: string;
             maxWithdraw?: string;
             minConfirm?: number;
+            /** @description a payout on this network needs the destination memo/tag (`memo`); a network known to take none refuses one, and any other accepts an optional one */
+            memoRequired?: boolean;
         };
         DepositChain: {
             /** @example ETH */
@@ -816,6 +1449,99 @@ export interface components {
              */
             createdAt?: number;
         };
+        Customer: {
+            /**
+             * @description your own id for this customer (1-50 letters, digits, `_` or `-`)
+             * @example user-1042
+             */
+            id: string;
+            /** @description a note for your own reference */
+            description: string;
+            /** @enum {string} */
+            type: "individual" | "corporate";
+            email?: string;
+            /** @description the customer's own payout address, kept for paying them back */
+            withdrawAddress?: string;
+            /** @description network of withdrawAddress */
+            withdrawChain?: string;
+            /**
+             * Format: int64
+             * @description unix ms
+             */
+            createdAt: number;
+            /**
+             * Format: int64
+             * @description unix ms
+             */
+            updatedAt: number;
+        };
+        CustomerCreate: {
+            /** @description your own id for this customer; must not start with `treasury_` */
+            id: string;
+            description?: string;
+            /**
+             * @default individual
+             * @enum {string}
+             */
+            type: "individual" | "corporate";
+            /** Format: email */
+            email?: string;
+            withdrawAddress?: string;
+            withdrawChain?: string;
+        };
+        CustomerUpdate: {
+            description?: string;
+            /** @enum {string} */
+            type?: "individual" | "corporate";
+            /** Format: email */
+            email?: string;
+            withdrawAddress?: string;
+            withdrawChain?: string;
+        };
+        CustomerAddress: {
+            customerId: string;
+            /** @example TRX */
+            chain: string;
+            /** @description permanent, reusable receive address for this customer on this network */
+            address: string;
+            /** @description destination tag/memo — required on memo networks; sending without it can lose funds */
+            memo?: string;
+            /** @description coins this address accepts on its network */
+            currencies: string[];
+            /** @description one EVM address shared by every EVM network created with it */
+            evm: boolean;
+            /**
+             * Format: int64
+             * @description unix ms
+             */
+            createdAt: number;
+        };
+        CustomerAddressDetail: components["schemas"]["CustomerAddress"] & {
+            /** @description the address was flagged as risky; payments to it may be held */
+            risk: boolean;
+            /** @description the address no longer receives */
+            expired: boolean;
+        };
+        CustomerPayment: {
+            /** @description unique per payment (dedupe key) */
+            transactionId: string;
+            customerId: string;
+            chain: string;
+            currency: string;
+            /** @description amount received */
+            amount: string;
+            /** @example PAID */
+            status: string;
+            address?: string;
+            /** @description the payer's address */
+            fromAddress?: string;
+            txHash?: string;
+            /**
+             * Format: int64
+             * @description unix ms
+             */
+            createdAt?: number;
+        };
         Deposit: {
             /** @description provider transaction id (stable dedupe key) */
             transactionId: string;
@@ -840,6 +1566,8 @@ export interface components {
         };
         PayOrderRecord: {
             merchantTradeNo: string;
+            /** @description your own reference for the checkout or invoice this payment settled, when it settled one */
+            reference?: string;
             /** @example PAID */
             status: string;
             amount: string;
@@ -849,6 +1577,16 @@ export interface components {
              * @description UTC ms
              */
             paidAt?: number;
+            /**
+             * @description total fee taken from this payment, in its currency; null when no fee is known for it
+             * @example 12.000000
+             */
+            fee: string | null;
+            /**
+             * @description amount - fee: what reached your balance; null when fee is null
+             * @example 988.000000
+             */
+            net: string | null;
         };
         WithdrawSuborderRecord: {
             merchantBatchNo: string;
@@ -857,6 +1595,13 @@ export interface components {
             amount: string;
             status: string;
             txId?: string;
+            /** @description where the sub-order paid out to */
+            recipientAddress?: string;
+            /**
+             * Format: int64
+             * @description when the payout was created, UTC ms
+             */
+            createdAt?: number;
         };
         FeePreview: {
             /** @example 1000.000000 */
@@ -871,24 +1616,42 @@ export interface components {
              */
             fee: string;
             /**
-             * @description amount - fee
+             * @description amount - fee. For a payout: what the recipient gets (the amount itself when you pay the fee)
              * @example 997.500000
              */
             net: string;
+            feeMode?: components["schemas"]["PayoutFeeMode"];
+            /**
+             * @description payout only: what leaves your balance (amount + fee when you pay the fee, the amount when the recipient does)
+             * @example 1002.500000
+             */
+            debit?: string;
         };
         RefundRequest: {
-            /** @description the original order's trade no */
+            /** @description the original order's trade no, or the checkout's token */
             merchantTradeNo: string;
             amount: components["schemas"]["Money"];
             reason?: string;
             /** @description idempotency key; auto-generated if omitted */
             refundRequestId?: string;
+            /** @description Where to send the refund on-chain — only for a customer who paid from an external wallet whose sending address is not known (the create call answers 409 refund_address_required otherwise), and only with the payouts:write scope (403 otherwise). A refund always goes back to the payer: to their exchange account when they paid from one (refundAddress is then refused, 400 refund_address_not_allowed), or to the address the payment came from when it is known on a network without memos, exactly as recorded (any other address, memo or chain is refused, 400 refund_address_mismatch). Refunds of one order cannot add up to more than was paid (422 refund_exceeds_paid). Where your account pays its fees per payment, a refund sent to a refundAddress keeps its processing fee: it is a withdrawal to an address you named, not a payment returned to its source. */
+            refundAddress?: {
+                /** @description the customer's receiving address */
+                address: string;
+                /**
+                 * @description network code; defaults to the network the order was paid on
+                 * @example TRX
+                 */
+                chain?: string;
+                /** @description memo/tag, for networks that need one */
+                memo?: string;
+            };
         };
         RefundOrder: {
             merchantTradeNo: string;
             refundRequestId: string;
             /**
-             * @description PENDING until the charge.refunded webhook (REFUND_SUCCESS/REFUND_REJECTED)
+             * @description PENDING until the refund completes (REFUND_SUCCESS, announced by the charge.refunded webhook with data.status REFUNDED) or is rejected (REFUND_REJECTED, announced by the charge.refund_failed webhook with data.status REFUND_FAILED; nothing was sent and the amount can be refunded again)
              * @example PENDING
              */
             status: string;
@@ -896,16 +1659,161 @@ export interface components {
             amount: string;
             /** @example USDT */
             currency: string;
+            /** @description REFUND_REJECTED only: why the refund was rejected, when the payment network gave a reason */
+            failReason?: string;
+        };
+        RecordCheckAsked: {
+            /** @enum {string} */
+            state: "checking";
+            /**
+             * Format: date-time
+             * @description when the check was asked (an earlier one still running answers with its own time)
+             */
+            at: string;
+        };
+        RecordCheck: {
+            /**
+             * @description none: no check asked in the last 15 minutes; checking: asked, not yet answered; done: see outcome
+             * @enum {string}
+             */
+            state: "none" | "checking" | "done";
+            /** Format: date-time */
+            at?: string;
+            /**
+             * @description What the check found. paid / settled / late_paid: booked (now or before; late_paid carries amount and currency). unpaid, part_paid, confirming, expired: the payment's state on the network. in_flight: still being processed. not_found_yet: the network has no record of it yet. too_soon: its notification normally arrives within this window; check again after retryAt. not_sent: the payout was not sent yet. final: nothing left to check. past_horizon: with our support team. test_mode: a test payout or refund settles on its own and is not looked up. unavailable: the account cannot be looked up right now. lookup_failed: no answer this time; try again later. no_late_payment / too_old: an expired payment with no later payment found, or too old to look up.
+             * @enum {string}
+             */
+            outcome?: "paid" | "unpaid" | "part_paid" | "confirming" | "expired" | "settled" | "in_flight" | "not_found_yet" | "too_soon" | "not_sent" | "final" | "past_horizon" | "test_mode" | "unavailable" | "lookup_failed" | "late_paid" | "no_late_payment" | "too_old";
+            /** Format: date-time */
+            retryAt?: string;
+            amount?: string;
+            currency?: string;
+            /** @description the record's status on our side now (as its own GET shows it) */
+            status: string;
+        };
+        SupportCaseOpen: {
+            /** @enum {string} */
+            kind: "payment" | "payout" | "refund";
+            /** @description a payment's token, a payout's merchantBatchNo, or a refund's refundRequestId */
+            recordId: string;
+            /**
+             * @description what is wrong: paid but shows unpaid, a payment that arrived late, a payout or refund not received, a webhook that never arrived, or something else
+             * @enum {string}
+             */
+            category: "paid_shows_unpaid" | "payment_late" | "payout_not_received" | "refund_not_received" | "webhook_missing" | "other";
+            /** @description what happened, in your words */
+            message: string;
+            author?: components["schemas"]["SupportCaseAuthor"];
+        };
+        /** @description Only when a platform you signed up through sends the request for you: the person signed in there. Leave it out from a dashboard session (it is refused there: the session is who writes). */
+        SupportCaseAuthor: {
+            /** @description the person's id on that platform */
+            id: string;
+            /** Format: email */
+            email: string;
+            name?: string;
+        };
+        SupportCaseMessageCreate: {
+            message: string;
+            author?: components["schemas"]["SupportCaseAuthor"];
+        };
+        SupportCase: {
+            /** @example sc_3f2a9c */
+            id: string;
+            /**
+             * @description what you and support call the case
+             * @example SC-7K2Q9D
+             */
+            reference: string;
+            /** @enum {string} */
+            mode: "live" | "test";
+            /** @enum {string} */
+            recordKind: "payment" | "payout" | "refund";
+            /** @description the record's reference: a payment's order reference, a payout's merchantBatchNo, a refund's refundRequestId */
+            recordReference: string;
+            /** @enum {string} */
+            category: "paid_shows_unpaid" | "payment_late" | "payout_not_received" | "refund_not_received" | "webhook_missing" | "other";
+            /**
+             * @description open: waiting on support; answered: support wrote back; closed: resolved (report it again to reopen it)
+             * @enum {string}
+             */
+            status: "open" | "answered" | "closed";
+            /** @description the email of the person who reported it */
+            openedBy: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        SupportCaseOpened: components["schemas"]["SupportCase"] & {
+            /** @description true when you already had this case open on the same record and category (nothing new was added) */
+            existing: boolean;
+        };
+        SupportCaseMessage: {
+            id: string;
+            /**
+             * @description merchant: you or your team; support: your provider's support team
+             * @enum {string}
+             */
+            author: "merchant" | "support";
+            /** @description your teammate's name or email, or your provider's name */
+            from: string;
+            body: string;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        SupportCaseDetail: components["schemas"]["SupportCase"] & {
+            /** @description what you reported */
+            description: string;
+            /** @description the record as it was when the case was opened (totals only), with any money it held on your balance then */
+            snapshot: {
+                [key: string]: unknown;
+            };
+            /** @description oldest first */
+            messages: components["schemas"]["SupportCaseMessage"][];
+        };
+        CheckoutSettleRequest: {
+            /** @description why, for your own records */
+            reason?: string;
+        };
+        UnderpaymentAccepted: {
+            token: string;
+            /** @enum {string} */
+            status: "PAID";
+            /** @description what it was accepted for: everything that arrived */
+            amount: components["schemas"]["Money"];
+            /** @description the amount the checkout was created for */
+            price: components["schemas"]["Money"];
+            /**
+             * Format: int64
+             * @description epoch ms
+             */
+            acceptedAt: number;
+        };
+        OverpaymentRefund: components["schemas"]["RefundOrder"] & {
+            /**
+             * @description the overpaid difference refunded: amountReceived − amount
+             * @example 5
+             */
+            extra: string;
         };
         PayoutItemRequest: {
             recipientAddress: string;
             chain: string;
             amount: components["schemas"]["Money"];
+            /** @description the on-chain destination memo/tag, sent with the payout. Required on a network that needs one (memoRequired in GET /v1/payouts/options: TON, XRP, XLM, ATOM, …; 422 memo_required without it), refused on a network known to take none (422 memo_not_applicable), and optional on a network not yet classified either way. It is not a note or label: payouts take no label. */
             memo?: string;
         };
         PayoutRequest: {
             items: components["schemas"]["PayoutItemRequest"][];
+            feeMode?: components["schemas"]["PayoutFeeMode"];
         };
+        /**
+         * @description Who pays a payout's fee. `sender` (default): the recipient gets exactly the amount and your balance is debited the amount plus the fee. `recipient`: your balance is debited exactly the amount and the fee comes out of what the recipient gets; an amount that does not cover the fee (or leaves less than the network minimum) is refused with `400 amount_below_fee`.
+         * @default sender
+         * @enum {string}
+         */
+        PayoutFeeMode: "sender" | "recipient";
         /** @enum {string} */
         PayoutStatus: "PENDING" | "SUBMITTED" | "PROCESSING" | "SUCCESS" | "PARTIAL" | "FAILED";
         PayoutSubOrder: {
@@ -914,10 +1822,13 @@ export interface components {
             amount: components["schemas"]["Money"];
             status: components["schemas"]["PayoutStatus"];
             txid?: string;
+            /** @description the on-chain destination memo/tag sent with this sub-order (memo networks only) */
+            memo?: string;
             /** @description the amount actually delivered — matters for a PARTIAL settlement */
             deliveredAmount?: string;
-            /** @description network fee deducted on this sub-order */
+            /** @description the total fee on this sub-order (one figure: everything this payout costs). Who paid it is `feeMode` */
             fee?: string;
+            feeMode?: components["schemas"]["PayoutFeeMode"];
         };
         PayoutBatch: {
             merchantBatchNo: string;
@@ -925,6 +1836,21 @@ export interface components {
             batchId?: string;
             status: components["schemas"]["PayoutStatus"];
             subOrders: components["schemas"]["PayoutSubOrder"][];
+            /** @description present on a payout your partner brand's support retried for you: the `merchantBatchNo` of the FAILED payout it retries (same recipients, networks and amounts, from your balance) */
+            retryOf?: string;
+            /** @description present on a FAILED payout your partner brand's support retried for you: the `merchantBatchNo` of the new payout. The original stays FAILED; a payout is retried at most once */
+            retriedBy?: string;
+            initiatedBy?: components["schemas"]["PayoutInitiator"];
+        };
+        /** @description Present only on a payout your partner brand's support started for you (a retry of a FAILED payout): on `GET /v1/payouts/{id}` and as `data.initiatedBy` on its `payout.settled` / `payout.partial` / `payout.failed` webhooks, next to `data.retryOf`. Absent on payouts you sent yourself. */
+        PayoutInitiator: {
+            /**
+             * @description who started it: your partner brand
+             * @enum {string}
+             */
+            type: "partner";
+            /** @description the brand's account id (your account's parent) */
+            brand: string;
         };
         /** @description specify exactly one of sellAmount / buyAmount */
         QuoteRequest: {
@@ -954,6 +1880,34 @@ export interface components {
             status: "SUCCESS" | "FAILED" | "PENDING";
             sell: components["schemas"]["Money"];
             buy: components["schemas"]["Money"];
+        };
+        ConvertOrderDetail: {
+            /** @description the conversion order number */
+            orderId: string;
+            /** @enum {string} */
+            status: "SUCCESS" | "FAILED" | "PENDING";
+            sell: components["schemas"]["Money"];
+            buy: components["schemas"]["Money"];
+            /** @description the executed rate, once known */
+            rate?: string;
+            /** @description the quote this conversion executed */
+            quoteId?: string;
+            /** Format: date-time */
+            createdAt?: string;
+        };
+        ConvertPair: {
+            /** @example BTC_USDT */
+            pair: string;
+            sellCurrency: string;
+            buyCurrency: string;
+            /** @description smallest amount of sellCurrency a quote may sell */
+            sellMin: string;
+            /** @description largest amount of sellCurrency a quote may sell */
+            sellMax: string;
+            /** @description smallest amount of buyCurrency a quote may buy */
+            buyMin: string;
+            /** @description largest amount of buyCurrency a quote may buy */
+            buyMax: string;
         };
         SubscriptionPlanRequest: {
             /** @description your reference + idempotency key for the plan */
@@ -1140,6 +2094,57 @@ export interface components {
             createdAt?: number;
             /** Format: int64 */
             paidAt?: number;
+            /**
+             * @description everything received in the amount's currency — within the payment window and after it (late transfers). Can be below `amount` (underpaid) or above it (overpaid)
+             * @example 1.000000
+             */
+            amountReceived?: string;
+            /**
+             * @description what is still owed: `0` once PAID, else `amount - amountReceived` (never negative)
+             * @example 0.000000
+             */
+            amountDue?: string;
+            /**
+             * @description UNDERPAID = the payment window closed with less than `amount` received (status EXPIRED; what arrived is credited to your balance); OVERPAID = more than `amount` arrived; LATE = money arrived after the payment window closed (credited, the payment is not re-opened or fulfilled); WRONG_ASSET = a payment in a coin or network this payment did not accept (held for manual resolution, not credited); null = none
+             * @enum {string|null}
+             */
+            paymentException?: "UNDERPAID" | "OVERPAID" | "LATE" | "WRONG_ASSET" | null;
+            /** @description set once an underpayment was accepted as paid (`POST /v1/checkouts/{token}/accept-underpayment`) */
+            shortAccepted?: {
+                /**
+                 * Format: int64
+                 * @description epoch ms
+                 */
+                at: number;
+                /** @description who accepted it: the member or API key id, or `partner:<brandId>` when your partner brand's support did */
+                by: string;
+                /** @description what it was accepted for: what had arrived */
+                amount: string;
+            };
+            /** @description each on-chain transfer received for this payment, oldest first */
+            transactions?: {
+                txHash: string;
+                amount: string;
+                /** @description the token sent (another token than the checkout's for a payment in another token) */
+                currency: string;
+                /**
+                 * Format: int64
+                 * @description epoch ms we recorded it
+                 */
+                receivedAt: number;
+                /** @description arrived after the payment window closed */
+                late: boolean;
+            }[];
+            /**
+             * @description once money arrived (PAID, or an underpaid / late payment): total fee taken from what was received, in the amount's currency; null when no fee is known for it
+             * @example 0.010000
+             */
+            fee?: string | null;
+            /**
+             * @description amountReceived - fee, what reached your balance; null when fee is null
+             * @example 0.990000
+             */
+            net?: string | null;
         };
         /** @description PATCH body for a checkout/invoice — every field optional. Omit a field to leave it unchanged; send `null` to clear it (redirectUrl/expiresAt/description). */
         InvoiceUpdate: {
@@ -1179,6 +2184,57 @@ export interface components {
             fullCurrType: string;
             /** Format: int64 */
             expireTime?: number;
+            /** @description paying in another token only: what you are credited (the invoice amount and currency); payAmount/payCurrency are what the payer sends */
+            orderAmount?: components["schemas"]["Money"];
+            /** @description paying in another token only: the rate fixed on the order */
+            rate?: string;
+            /** @description paying in another token only: the amount to send was not reported yet, so payAmount is an estimate */
+            payAmountEstimated?: boolean;
+        };
+        ChainTx: {
+            chain: string;
+            fullCurrType: string;
+            /** @description the order's deposit address */
+            address: string;
+            /** @description the sender, when reported */
+            fromAddress?: string;
+            amount: string;
+            /** @description on-chain transaction hash */
+            txId: string;
+            /**
+             * @description compliance check of this transfer; empty when not reported
+             * @enum {string}
+             */
+            compliance: "ACCEPTED" | "PEND" | "REJECTED" | "";
+            /** Format: date-time */
+            detectedAt?: string;
+            /** Format: date-time */
+            confirmingAt?: string;
+            /** Format: date-time */
+            confirmedAt?: string;
+        };
+        TxBucket: {
+            amount: string;
+            txs: components["schemas"]["ChainTx"][];
+        };
+        TxTerm: {
+            /** @description confirmed transfers */
+            done: components["schemas"]["TxBucket"];
+            /** @description transfers still confirming or held by the compliance check */
+            wait: components["schemas"]["TxBucket"];
+        };
+        TransactionDetail: {
+            prepayId: string;
+            merchantTradeNo: string;
+            status: string;
+            /** @description what you are credited */
+            order: components["schemas"]["Money"];
+            /** @description what the payer pays (differs from order when paid in another token) */
+            pay: components["schemas"]["Money"];
+            /** @description transfers that arrived while the order was valid */
+            inTerm: components["schemas"]["TxTerm"];
+            /** @description transfers that arrived after it expired */
+            outOfTerm: components["schemas"]["TxTerm"];
         };
         Country: {
             id: number;
@@ -1192,15 +2248,21 @@ export interface components {
             iban?: string;
             /** @enum {string} */
             status: "approved" | "pending" | "materials" | "rejected";
-            /** @description review note — the rejection reason when status is rejected */
+            /** @description review note — the rejection reason when status is rejected, or what review asks for when status is materials */
             memo?: string;
         };
         /** @description supplementary documents when a bank's status is 'materials'. Each file base64; ≤4MB; jpg/png/pdf. */
         BankMaterialsRequest: {
-            /** @description company registration / business license */
+            /** @description company registration / incorporation certificate, business license */
             certificate: components["schemas"]["DocFile"][];
-            /** @description government-issued ID */
+            /** @description passport or other government-issued ID of the relevant individuals */
             passport: components["schemas"]["DocFile"][];
+            /** @description shareholder register or ownership documents */
+            shareHolders: components["schemas"]["DocFile"][];
+            /** @description shareholding / beneficial-ownership structure chart */
+            shareHoldingStructure: components["schemas"]["DocFile"][];
+            /** @description any other document the review asked for (optional) */
+            additional?: components["schemas"]["DocFile"][];
         };
         DocFile: {
             filename: string;
@@ -1212,10 +2274,18 @@ export interface components {
             bankAccountName: string;
             bankName: string;
             countryId: number;
+            /** @description account number or IBAN */
             iban: string;
-            swift?: string;
-            address?: string;
+            /** @description SWIFT/BIC code */
+            swift: string;
+            /** @description the bank's address */
+            address: string;
+            /** @description routing or clearing code */
             remittanceLineNumber?: string;
+            /** @description intermediary (agent) bank name, when transfers route through one */
+            agentBankName?: string;
+            /** @description intermediary (agent) bank SWIFT/BIC */
+            agentBankSwift?: string;
             /** @description bank statement (base64), used for verification */
             file: {
                 filename: string;
@@ -1253,8 +2323,11 @@ export interface components {
             fiatCurrency: string;
             cryptoAmount: string;
             fiatAmount: string;
-            /** @enum {string} */
-            status: "PENDING" | "DISPATCHED" | "SUCCESS" | "FAILED";
+            /**
+             * @description REFUNDED — the bank payout came back after completing and the crypto was returned to your balance
+             * @enum {string}
+             */
+            status: "PENDING" | "DISPATCHED" | "SUCCESS" | "FAILED" | "REFUNDED";
             bankSlipInfo?: string;
             /** Format: int64 */
             createdAt?: number;
@@ -1265,6 +2338,105 @@ export interface components {
              * @description Response-only opaque keyset cursor — you don't set it. To fetch the next page, pass this value back as the `before` query param. `null` means this was the last page.
              * @example eyJpZCI6IjAxSlgwUTdBQiIsInRzIjoxNzE5NzkyMDAwMDAwfQ
              */
+            nextCursor: string | null;
+        };
+        /** @description Send exactly one of `fiatAmount` (what you will wire) or `cryptoAmount` (what you want credited). */
+        OnRampQuoteRequest: {
+            /**
+             * @description crypto to receive (USDT or USDC)
+             * @example USDT
+             */
+            cryptoCurrency: string;
+            /**
+             * @description fiat you wire (USD)
+             * @example USD
+             */
+            fiatCurrency: string;
+            /** @example 1000 */
+            fiatAmount?: string;
+            cryptoAmount?: string;
+            /** @description your approved bank account the wire is sent from (see `GET /v1/onramp/banks`) */
+            bankAccountId: string;
+        };
+        OnRampFeeItem: {
+            /** @description BANK (bank channel), SERVICE (processing) or SUBSIDY (a promotional amount taken off the fees) */
+            feeType: string;
+            amount: string;
+        };
+        OnRampQuote: {
+            quoteToken: string;
+            /** @description seconds the quote can be used */
+            validPeriod: number;
+            cryptoCurrency: string;
+            /** @description what will be credited */
+            cryptoAmount: string;
+            fiatCurrency: string;
+            /** @description what you wire */
+            fiatAmount: string;
+            fiatRate: string;
+            /** @description estimated total fees */
+            tradeFee?: string;
+            feeCurrency?: string;
+        };
+        /** @description The amounts are the quote's: an order names only the quote and the bank account it was priced for. */
+        OnRampOrderRequest: {
+            quoteToken: string;
+            bankAccountId: string;
+        };
+        OnRampConfirmRequest: {
+            /** @description the transfer receipt (base64), jpg/png/pdf up to 4MB */
+            receipt: {
+                filename: string;
+                /** @enum {string} */
+                contentType: "image/jpeg" | "image/jpg" | "image/png" | "application/pdf";
+                dataBase64: string;
+            };
+        };
+        /** @description the bank account to wire the fiat to */
+        OnRampPayTo: {
+            accountName: string;
+            bankName: string;
+            bankCountry?: string;
+            bankAddress?: string;
+            bankCode?: string;
+            branchCode?: string;
+            /** @description IBAN or account number */
+            iban: string;
+            swift?: string;
+            routingNumber?: string;
+            agentBankName?: string;
+            agentBankSwift?: string;
+        };
+        OnRampOrder: {
+            /** @description our id for the order */
+            id: string;
+            /** @description the processing order id (also `orderRef` on the onramp.* webhooks); empty while CREATING */
+            orderId: string;
+            bankAccountId: string;
+            /** @enum {string} */
+            status: "CREATING" | "PENDING" | "PROCESSING" | "SUCCESS" | "CANCELLED" | "FAILED";
+            cryptoCurrency: string;
+            /** @description credited on SUCCESS */
+            cryptoAmount: string;
+            fiatCurrency: string;
+            /** @description the amount to wire */
+            fiatAmount: string;
+            fiatRate?: string;
+            payTo?: components["schemas"]["OnRampPayTo"];
+            /** @description put this reference on the wire so it can be matched */
+            transferRemark?: string;
+            tradeFee?: string;
+            feeCurrency?: string;
+            fees?: components["schemas"]["OnRampFeeItem"][];
+            errorMessage?: string;
+            /** Format: int64 */
+            createdAt: number;
+            /** Format: int64 */
+            updatedAt: number;
+        };
+        OnRampOrderPage: {
+            items: components["schemas"]["OnRampOrder"][];
+            /** @description Response-only opaque keyset cursor — pass it back as `before` for the next page. `null` means this was the last page. */
             nextCursor: string | null;
         };
         GiftTemplate: {
@@ -1279,14 +2451,21 @@ export interface components {
             amount: components["schemas"]["Money"];
         };
         GiftCard: {
+            /** @description Our id for the card, assigned before it is issued. Present on every card you issued; `cardNum` is empty until the issue is confirmed. */
+            id?: string;
             cardNum: string;
             /** @description redemption key — store securely */
             cardKey: string;
             title: string;
             templateId: string;
             amount: components["schemas"]["Money"];
-            /** @enum {string} */
-            status: "PENDING" | "ACTIVE" | "REDEEMED" | "FROZEN" | "FAILED" | "REVIEW";
+            /**
+             * @description PENDING = issued, payment not confirmed yet; UNKNOWN = the issue got no answer, so whether a card exists is not confirmed (it has no `cardNum`; we review it — do not reissue); REVIEW = manual review; ACTIVE = paid, not redeemed; REDEEMED; FROZEN; FAILED = payment failed or review rejected (balance returned).
+             * @enum {string}
+             */
+            status: "PENDING" | "ACTIVE" | "REDEEMED" | "FROZEN" | "FAILED" | "REVIEW" | "UNKNOWN";
+            /** @description Why the card failed, or why its outcome is unknown. */
+            error?: string;
             /** Format: int64 */
             createdAt?: number;
         };
@@ -1339,6 +2518,34 @@ export interface components {
         };
         /** @description idempotency/uniqueness conflict — the key was reused with a different payload, or the resource already exists */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Not permitted: missing scope, account not active, not your direct sub-merchant, mode mismatch, or feature not enabled (code feature_disabled) */
+        Forbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Rate limited; retry after the number of seconds in Retry-After */
+        TooManyRequests: {
+            headers: {
+                "Retry-After"?: number;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Temporarily unavailable */
+        Unavailable: {
             headers: {
                 [name: string]: unknown;
             };
@@ -1468,6 +2675,10 @@ export interface operations {
                 amount: string;
                 currency: string;
                 paymentType?: "CHECKOUT" | "WITHDRAWAL" | "PAYOUT" | "OFFRAMP" | "GIFTCARD";
+                /** @description payout only (required there): the network */
+                chain?: string;
+                /** @description payout only: who pays the fee (default sender) */
+                feeMode?: components["schemas"]["PayoutFeeMode"];
                 tenantId?: string;
             };
             header?: never;
@@ -1556,6 +2767,33 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    listRefundChains: {
+        parameters: {
+            query: {
+                currency: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["RefundChain"][];
+                        /** @description Always `null` — returned in full. */
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
     getRefund: {
         parameters: {
             query?: never;
@@ -1578,6 +2816,223 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    getRecordCheck: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description the kind of record: an invoice, a checkout link, a payout or a refund */
+                kind: "invoice" | "checkout" | "payout" | "refund";
+                /** @description an invoice's or checkout link's token, a payout's merchantBatchNo, or a refund's refundRequestId */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordCheck"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    checkRecordNow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description the kind of record: an invoice, a checkout link, a payout or a refund */
+                kind: "invoice" | "checkout" | "payout" | "refund";
+                /** @description an invoice's or checkout link's token, a payout's merchantBatchNo, or a refund's refundRequestId */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Check queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordCheckAsked"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description the record already has its final status (code nothing_to_check) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listSupportCases: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["SupportCase"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description no provider to report to (code no_brand) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    openSupportCase: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SupportCaseOpen"];
+            };
+        };
+        responses: {
+            /** @description You already had this case open */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupportCaseOpened"];
+                };
+            };
+            /** @description Case opened */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupportCaseOpened"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description no provider to report to (code no_brand), or support is already looking into this record (code already_reported) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    getSupportCase: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupportCaseDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    writeOnSupportCase: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SupportCaseMessageCreate"];
+            };
+        };
+        responses: {
+            /** @description Sent */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupportCaseMessage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description the case is closed (code case_closed) or full (code case_full) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
         };
     };
     createPayout: {
@@ -1608,6 +3063,16 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             409: components["responses"]["Conflict"];
+            /** @description memo_required — the item's network needs its destination memo/tag; memo_not_applicable — a memo on a network that takes none (a payout label isn't supported) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            503: components["responses"]["Unavailable"];
         };
     };
     listWithdrawOptions: {
@@ -1634,6 +3099,41 @@ export interface operations {
                     };
                 };
             };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listPayoutRecords: {
+        parameters: {
+            query?: {
+                currency?: string;
+                /** @description epoch ms */
+                from?: number;
+                /** @description epoch ms */
+                to?: number;
+                limit?: number;
+                offset?: number;
+                withdrawOrderId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["WithdrawalRecord"][];
+                        /** @description Always `null` — page with `offset`. */
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
         };
     };
@@ -1804,6 +3304,494 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DepositAddress"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listConversionCurrencies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /**
+                         * @example [
+                         *       "USDT",
+                         *       "BTC",
+                         *       "ETH"
+                         *     ]
+                         */
+                        items: string[];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listConversionPairs: {
+        parameters: {
+            query: {
+                /** @example BTC */
+                currency: string;
+                side?: "buy" | "sell";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ConvertPair"][];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getConversion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                orderId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConvertOrderDetail"];
+                };
+            };
+        };
+    };
+    listCustomers: {
+        parameters: {
+            query?: {
+                /** @description case-insensitive substring search over the list's reference/identifier columns */
+                q?: components["parameters"]["SearchQuery"];
+                /** @description page size (default 25, max 100) */
+                limit?: components["parameters"]["PageLimit"];
+                /** @description Opaque keyset cursor for paging. Omit for the first page; to fetch the next page, pass the previous response's `nextCursor` here. Don't construct or parse it. */
+                before?: components["parameters"]["PageBefore"];
+                /** @description sort by creation time — desc (newest first, default) or asc (oldest first). Keyset-stable in both directions. */
+                order?: components["parameters"]["PageOrder"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["Customer"][];
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createCustomer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description opaque client-chosen key; retrying with the same key + body replays the original response, a different body returns 409 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomerCreate"];
+            };
+        };
+        responses: {
+            /** @description Already existed — the existing customer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listCustomerChains: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["DepositChain"][];
+                        nextCursor: null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getCustomer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteCustomer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateCustomer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description opaque client-chosen key; retrying with the same key + body replays the original response, a different body returns 409 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomerUpdate"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listCustomerAddresses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["CustomerAddress"][];
+                        nextCursor: null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createCustomerAddress: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description opaque client-chosen key; retrying with the same key + body replays the original response, a different body returns 409 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @example TRX */
+                    chain: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerAddress"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createCustomerEvmAddress: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description opaque client-chosen key; retrying with the same key + body replays the original response, a different body returns 409 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @example [
+                     *       "ETH",
+                     *       "BSC"
+                     *     ]
+                     */
+                    chains: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["CustomerAddress"][];
+                        nextCursor: null;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCustomerAddress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+                /** @description network code (from GET /v1/customers/chains) */
+                chain: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerAddressDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteCustomerAddress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+                /** @description network code (from GET /v1/customers/chains) */
+                chain: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    simulateCustomerPayment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+                /** @description network code (from GET /v1/customers/chains) */
+                chain: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @example USDT */
+                    currency: string;
+                    /** @example 25 */
+                    amount: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerPayment"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listCustomerPayments: {
+        parameters: {
+            query?: {
+                chain?: string;
+                from?: number;
+                to?: number;
+                /** @description Opaque keyset cursor for paging. Omit for the first page; to fetch the next page, pass the previous response's `nextCursor` here. Don't construct or parse it. */
+                before?: components["parameters"]["PageBefore"];
+            };
+            header?: never;
+            path: {
+                /** @description your customer id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["CustomerPayment"][];
+                        nextCursor: string | null;
+                    };
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -2205,6 +4193,93 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    getCheckoutTransaction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransactionDetail"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    acceptCheckoutUnderpayment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CheckoutSettleRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted — the checkout is PAID for what arrived */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnderpaymentAccepted"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    refundCheckoutOverpayment: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description opaque client-chosen key; retrying with the same key + body replays the original response, a different body returns 409 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CheckoutSettleRequest"];
+            };
+        };
+        responses: {
+            /** @description Created — the refund of the overpaid difference */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverpaymentRefund"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+        };
+    };
     listInvoices: {
         parameters: {
             query?: {
@@ -2336,6 +4411,29 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getInvoiceTransaction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransactionDetail"];
+                };
+            };
             404: components["responses"]["NotFound"];
         };
     };
@@ -2535,7 +4633,7 @@ export interface operations {
                 /** @description case-insensitive substring search over the list's reference/identifier columns */
                 q?: components["parameters"]["SearchQuery"];
                 /** @description narrow to one order status */
-                status?: "PENDING" | "DISPATCHED" | "SUCCESS" | "FAILED";
+                status?: "PENDING" | "DISPATCHED" | "SUCCESS" | "FAILED" | "REFUNDED";
             };
             header?: never;
             path?: never;
@@ -2553,6 +4651,199 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    listOnRampBanks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["Bank"][];
+                        /** @description Always `null` — this list is returned in full. */
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    onRampQuote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OnRampQuoteRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnRampQuote"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    listOnRampOrders: {
+        parameters: {
+            query?: {
+                /** @description page size (default 25, max 100) */
+                limit?: components["parameters"]["PageLimit"];
+                /** @description Opaque keyset cursor for paging. Omit for the first page; to fetch the next page, pass the previous response's `nextCursor` here. Don't construct or parse it. */
+                before?: components["parameters"]["PageBefore"];
+                /** @description sort by creation time — desc (newest first, default) or asc (oldest first). Keyset-stable in both directions. */
+                order?: components["parameters"]["PageOrder"];
+                /** @description case-insensitive substring search over the list's reference/identifier columns */
+                q?: components["parameters"]["SearchQuery"];
+                /** @description narrow to one order status */
+                status?: "CREATING" | "PENDING" | "PROCESSING" | "SUCCESS" | "CANCELLED" | "FAILED";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnRampOrderPage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createOnRampOrder: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description opaque client-chosen key; retrying with the same key + body replays the original response, a different body returns 409 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OnRampOrderRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnRampOrder"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getOnRampOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnRampOrder"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    confirmOnRampOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OnRampConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnRampOrder"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    cancelOnRampOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnRampOrder"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
         };
     };
     listGiftTemplates: {
@@ -2592,7 +4883,7 @@ export interface operations {
                 /** @description case-insensitive substring search over the list's reference/identifier columns */
                 q?: components["parameters"]["SearchQuery"];
                 /** @description narrow to one card status */
-                status?: "PENDING" | "ACTIVE" | "REDEEMED" | "FROZEN" | "FAILED" | "REVIEW";
+                status?: "PENDING" | "ACTIVE" | "REDEEMED" | "FROZEN" | "FAILED" | "REVIEW" | "UNKNOWN";
             };
             header?: never;
             path?: never;
