@@ -36,8 +36,8 @@ const ap = new AbsolutePay({
 
 const { items: balances } = await ap.balances.list();
 const preview = await ap.fees.preview({ amount: "100", currency: "USDT" });
-// Withdrawal/payout fees are per-chain — pass `chain`:
-const payoutFee = await ap.fees.preview({ amount: "100", currency: "USDT", paymentType: "WITHDRAWAL", chain: "MATIC" });
+// Payout fees are per-chain — pass `chain` (and optionally `feeMode`, see "Payouts" below):
+const payoutFee = await ap.fees.preview({ amount: "100", currency: "USDT", paymentType: "PAYOUT", chain: "MATIC" });
 
 // Hosted checkout — the payer picks the asset/chain on the /pay/<token> page:
 const checkout = await ap.checkouts.create({
@@ -64,11 +64,11 @@ console.log(checkout.checkoutUrl); // redirect the payer here
 | Namespace | Highlights |
 |---|---|
 | `ap.balances` | `list()` → `{ items }` |
-| `ap.fees` | `preview({ amount, currency, paymentType?, chain? })` — `chain` required for `WITHDRAWAL`/`PAYOUT` |
+| `ap.fees` | `preview({ amount, currency, paymentType?, chain?, feeMode? })` — `chain` required for `WITHDRAWAL`/`PAYOUT` |
 | `ap.checkouts` | `create(...)`, `list(query)`, `get(token)`, `update(token, patch)`, `del(token)` |
 | `ap.invoices` | `create(...)` (**`chain` required**), `list(query)`, `get(token)`, `update(token, patch)`, `del(token)` |
 | `ap.deposits` | `chains()`, `createAddress({ chain })`, `addresses(query)`, `getAddress(chain)`, `list(query)` |
-| `ap.payouts` | `create(items, { idempotencyKey? })`, `options({ currency })`, `get(id)` |
+| `ap.payouts` | `create({ items, feeMode? }, { idempotencyKey? })`, `options({ currency })`, `get(id)` |
 | `ap.refunds` | `create(..., { idempotencyKey? })`, `get(id)`, `list(query)` |
 | `ap.conversions` | `quote(...)`, `execute(..., { idempotencyKey? })`, `list(query)` |
 | `ap.subscriptions` | `create(..., { idempotencyKey? })`, `list(query)`, `deductions(no)`, `cancel(no)`, `plans.list()`, `plans.create(..., { idempotencyKey? })` |
@@ -107,6 +107,34 @@ const { items: chains } = await ap.deposits.chains();
 const address = await ap.deposits.createAddress({ chain: "ETH" }); // mint-or-return, idempotent
 const { items: history } = await ap.deposits.list({ chain: "ETH" }); // settled deposit history
 ```
+
+### Payouts
+
+`payouts.options({ currency })` lists each chain's limits (`minWithdraw`, `maxWithdraw`, `memoRequired`);
+it does not carry a fee. Price a payout with `fees.preview` and choose who pays the fee with `feeMode`:
+
+- `"sender"` (default) — the recipient gets exactly the amount; the balance pays amount + fee.
+- `"recipient"` — the balance pays exactly the amount; the fee comes out of what the recipient gets.
+
+```ts
+const quote = await ap.fees.preview({
+  amount: "25.00",
+  currency: "USDT",
+  paymentType: "PAYOUT",
+  chain: "TRON",
+  feeMode: "recipient",
+});
+// quote.fee = total fee, quote.net = what the recipient gets, quote.debit = what leaves the balance
+
+const batch = await ap.payouts.create(
+  { items: [{ recipientAddress: "T...", chain: "TRON", amount: { amount: "25.00", currency: "USDT" } }], feeMode: "recipient" },
+  { idempotencyKey: crypto.randomUUID() },
+);
+console.log(batch.subOrders[0]?.fee); // the sub-order's total fee
+```
+
+A recipient-mode amount that does not cover the fee is refused with `400 amount_below_fee`; a
+`503 fee_unavailable` means the fee can't be priced right now — retry shortly.
 
 ## Webhooks
 
