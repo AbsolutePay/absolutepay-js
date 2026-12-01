@@ -129,6 +129,36 @@ describe("AbsolutePay client", () => {
     expect(s.last().headers["Idempotency-Key"]).toBeUndefined();
   });
 
+  it("sends feeMode in the payout body and reads each sub-order's total fee", async () => {
+    const s = stub(202, {
+      merchantBatchNo: "po_2",
+      status: "PROCESSING",
+      subOrders: [{ recipientAddress: "0xabc", chain: "MATIC", amount: { amount: "10.00", currency: "USDT" }, status: "PENDING", fee: "0.25", feeMode: "recipient" }],
+    });
+    const items = [{ recipientAddress: "0xabc", chain: "MATIC", amount: { amount: "10.00", currency: "USDT" } }];
+    const batch = await client(s).payouts.create({ items, feeMode: "recipient" });
+    expect(JSON.parse(s.last().body ?? "{}")).toEqual({ items, feeMode: "recipient" });
+    expect(batch.subOrders[0]?.fee).toBe("0.25");
+    expect(batch.subOrders[0]?.feeMode).toBe("recipient");
+  });
+
+  it("omits feeMode from the payout body when not given (server default: sender)", async () => {
+    const s = stub(202, { merchantBatchNo: "po_3", status: "PROCESSING", subOrders: [] });
+    await client(s).payouts.create({ items: [{ recipientAddress: "0xabc", chain: "MATIC", amount: { amount: "1.00", currency: "USDT" } }] });
+    expect(JSON.parse(s.last().body ?? "{}")).not.toHaveProperty("feeMode");
+  });
+
+  it("surfaces amount_below_fee and fee_unavailable payout errors", async () => {
+    const items = [{ recipientAddress: "0xabc", chain: "MATIC", amount: { amount: "0.10", currency: "USDT" } }];
+    for (const [status, code] of [[400, "amount_below_fee"], [503, "fee_unavailable"]] as const) {
+      const s = stub(status, { code, title: code });
+      const err = await client(s).payouts.create({ items, feeMode: "recipient" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AbsolutePayError);
+      expect((err as AbsolutePayError).status).toBe(status);
+      expect((err as AbsolutePayError).code).toBe(code);
+    }
+  });
+
   it("wires Idempotency-Key on refunds/conversions/offramp money POSTs", async () => {
     const refund = stub(201, { merchantTradeNo: "o1", refundRequestId: "rf_1", status: "PENDING", amount: "1", currency: "USDT" });
     await client(refund).refunds.create(

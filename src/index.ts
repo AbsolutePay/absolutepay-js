@@ -11,8 +11,8 @@ export { signRequest, canonicalRequest } from "./signing.js";
 export type { SignatureHeaders } from "./signing.js";
 
 // Shared + per-resource types
-export type { Money, PaymentType, Balance, FeePreview, Page, PageQuery, IdempotencyOptions } from "./types.js";
-export type { PayoutItem, PayoutBatch, WithdrawOption } from "./resources/payouts.js";
+export type { Money, PaymentType, PayoutFeeMode, Balance, FeePreview, Page, PageQuery, IdempotencyOptions } from "./types.js";
+export type { PayoutItem, PayoutBatch, PayoutSubOrder, CreatePayoutParams, WithdrawOption } from "./resources/payouts.js";
 export type { CreateRefundParams, Refund, LedgerEntry, LedgerPage, LedgerQuery } from "./resources/refunds.js";
 export type { QuoteParams, ConvertQuote, ConvertOrder } from "./resources/conversions.js";
 export type {

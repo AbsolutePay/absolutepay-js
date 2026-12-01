@@ -48,6 +48,21 @@ describe("fees.preview — chain (platform-179)", () => {
     }
   });
 
+  it("forwards feeMode for a PAYOUT preview and returns debit/feeMode", async () => {
+    const s = stub({ amount: "10", currency: "USDT", paymentType: "PAYOUT", fee: "0.25", net: "9.75", feeMode: "recipient", debit: "10" });
+    const p = await client(s.fetch).fees.preview({ amount: "10", currency: "USDT", paymentType: "PAYOUT", chain: "MATIC", feeMode: "recipient" });
+    expect(s.last().url).toBe("https://api.test/v1/fees/preview?amount=10&currency=USDT&paymentType=PAYOUT&chain=MATIC&feeMode=recipient");
+    expect(p.feeMode).toBe("recipient");
+    expect(p.debit).toBe("10");
+    expect(p.net).toBe("9.75");
+  });
+
+  it("omits feeMode from the query when not given", async () => {
+    const s = stub(PREVIEW);
+    await client(s.fetch).fees.preview({ amount: "4", currency: "USDT", paymentType: "PAYOUT", chain: "MATIC" });
+    expect(s.last().url).toBe("https://api.test/v1/fees/preview?amount=4&currency=USDT&paymentType=PAYOUT&chain=MATIC");
+  });
+
   it("omits chain for a pay-in (CHECKOUT) preview", async () => {
     const s = stub({ amount: "4", currency: "USDT", paymentType: "CHECKOUT", fee: "0.04", net: "3.96" });
     await client(s.fetch).fees.preview({ amount: "4", currency: "USDT" });
